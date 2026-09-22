@@ -54,6 +54,20 @@ pip install flash-attn --no-build-isolation
 2. Run symbolic oracle demo: `python approach3_symbolic/algo_demo.py`
 3. Run full evaluation notebooks in `notebooks/`
 
+## Research Framing
+
+See [`docs/RESEARCH_REFRAMING.md`](docs/RESEARCH_REFRAMING.md) for the current
+thesis hypothesis (v2, two-tier): **ordering** (pure re-ranking, zero-FNR,
+accuracy-only, conditional on a trained relevance signal) and **budgeting**
+(relevance-bounded tries, swept FNR/efficiency tradeoff) inside hard
+constrained decoding, gated by the R1 sanity check
+(`results/e5_rerank_sanity.json`).
+
+For an in-depth treatment of the Symbolic TypeOracle itself (design, formal
+properties, SIR/FNR analysis, oracle decomposition), see
+[`docs/TYPEORACLE_MINI_PAPER.md`](docs/TYPEORACLE_MINI_PAPER.md).
+
+
 ## Citation
 
 ```bibtex
