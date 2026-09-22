@@ -2,7 +2,7 @@
 experiment.py — Metrics, per-condition runners, and dataset-level orchestration.
 
 - ``PrepCache`` — per-question precomputed graph, oracle, paths, tokenization
-- ``compute_hits`` — Hits@1 evaluation metric
+- ``compute_hits`` — legacy raw-completion hit count
 - ``_run_baseline`` / ``_run_v1`` / ``_run_v2`` / ``_run_v3`` — single-sample runners
 - ``run_condition`` — loops over a dataset for one condition, with checkpoint/resume
 """
@@ -27,6 +27,7 @@ from decoding import (
     run_lazy_decoding,
 )
 from invariants import check_all_invariants
+from evaluation import compute_answer_metrics
 from trie_utils import (
     build_filtered_trie,
     build_trie_from_token_ids,
@@ -196,7 +197,7 @@ class PrepCache:
         for ent in self.data.get("a_entity", []):
             gold_types |= set(self.oracle.get_types(ent))
         if not gold_types:
-            return [], self.all_paths  # no known types -> admit all (fallback)
+            return self.get_all_token_ids(tokenizer), self.all_paths
 
         filtered_paths = [
             p for p in self.all_paths
@@ -221,7 +222,7 @@ class PrepCache:
 
 
 def compute_hits(preds):
-    """Compute Hits@1 using the repo's substring evaluator.
+    """Compute legacy raw-completion hits across all returned beams.
 
     Matches ``src.utils.qa_utils.eval_hit`` on the raw prediction string.
     """
@@ -385,7 +386,7 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
 
 
 def _build_result_dict(qid, question, prediction_str, ground_truth, cond_name, *, extra=None):
-    """Build a uniform result record (prediction always a string, never ``[]``)."""
+    """Preserve a single completion or an ordered list of beam completions."""
     result = {
         "id": qid,
         "question": question,
@@ -804,8 +805,12 @@ def run_condition(
     metrics = {
         "condition": cond_name,
         "n": n,
+        # Deprecated aliases retain their historical raw-completion semantics.
         "hits": hits,
         "hit_at_1": round(hits / max(1, n) * 100, 1),
+        "legacy_raw_hits": hits,
+        "legacy_raw_hit_pct": round(hits / max(1, n) * 100, 1),
+        **compute_answer_metrics(preds),
         "time_s": round(elapsed, 1),
         "n_dead_ends": n_dead_ends,
         "n_skipped": n_skipped,
@@ -813,7 +818,9 @@ def run_condition(
     }
 
     logger.info(
-        "%s: %d questions, Hits@1=%d/%d (%.1f%%), %.0fs, dead_ends=%d, skipped=%d",
-        cond_name, n, hits, n, metrics["hit_at_1"], elapsed, n_dead_ends, n_skipped,
+        "%s: %d questions, rank1=%.1f%%, beam=%.1f%%, legacy_raw=%.1f%%, "
+        "%.0fs, dead_ends=%d, skipped=%d",
+        cond_name, n, metrics["rank1_answer_hit_pct"], metrics["beam_answer_hit_pct"],
+        metrics["legacy_raw_hit_pct"], elapsed, n_dead_ends, n_skipped,
     )
     return metrics

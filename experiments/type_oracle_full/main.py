@@ -863,8 +863,8 @@ def _run(args, output_base, gpu_name, vram_gb, capability):
             "Dataset",
             "Condition",
             "N",
-            "Hits@1",
-            "Hit%",
+            "Rank1%",
+            "Beam%",
             "Time",
             "DeadEnd",
             "Skip",
@@ -872,12 +872,12 @@ def _run(args, output_base, gpu_name, vram_gb, capability):
         logger.info("-" * 80)
         for (ds, cond), m in all_summary.items():
             logger.info(
-                "%-15s %-20s %6d %8d %7.1f%% %7.0fs %8d %8d",
+                "%-15s %-20s %6d %7.1f%% %7.1f%% %7.0fs %8d %8d",
                 ds,
                 cond,
                 m["n"],
-                m["hits"],
-                m["hit_at_1"],
+                m.get("rank1_answer_hit_pct", float("nan")),
+                m.get("beam_answer_hit_pct", float("nan")),
                 m["time_s"],
                 m["n_dead_ends"],
                 m["n_skipped"],

@@ -1,5 +1,37 @@
 # Evaluation Metrics Guide
 
+## Current protocol (evaluation version 2)
+
+New experiment summaries separate three scores, all expressed as percentages:
+
+| Field | Definition |
+|---|---|
+| `rank1_answer_hit_pct` | The first returned hypothesis has a matching extracted answer. |
+| `beam_answer_hit_pct` | At least one returned hypothesis has a matching extracted answer. |
+| `legacy_raw_hit_pct` | A gold answer occurs anywhere in the joined raw completions, including reasoning text. |
+
+Answer matching retains `qa_utils.eval_hit`'s normalized substring matching;
+these are not exact-match scores. Answers are extracted after `# Answer:` or
+`Answer:`. For v2's path-only output, the final entity is its answer. Other
+outputs without an answer marker count as misses. Beam order is preserved:
+an invalid first hypothesis does not promote the second to rank 1.
+
+`rank1_answer_hits`, `beam_answer_hits`, and `legacy_raw_hits` are the counts.
+The denominator is `n`, the number of saved prediction records, including
+empty predictions and records without usable gold answers. Monitor
+`n_missing_rank1_answer` and `n_missing_gold`. Samples skipped by a runner
+are still excluded; compare conditions on identical question IDs before
+making paired claims. Beam success uses all returned hypotheses and does
+not imply a fixed k or recovery of every gold answer.
+
+The deprecated `hits` and `hit_at_1` fields retain their historical
+**raw-completion** meaning for compatibility. Do not interpret `hit_at_1`
+as rank-1 accuracy. Old summaries are not rewritten and have no
+`evaluation_version: 2`; recompute from predictions to compare protocols.
+
+The sections below describe historical metrics and results. Their “Hits@1”
+labels refer to the legacy evaluator, not the answer-only rank-1 score above.
+
 ## Overview
 
 This document describes all available evaluation metrics for the DCA-Trie experiments. We have **12 metrics** across 4 categories, providing a comprehensive view of model performance.

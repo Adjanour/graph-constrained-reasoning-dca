@@ -46,6 +46,7 @@ def test_every_method_maps_to_registered_conditions():
     registered = {
         "GCR_Baseline", "DCA_v1_Static", "DCA_v2_Dynamic", "DCA_v2_NoGates",
         "DCA_v3_Lazy", "DCA_v3_NoGates",
+        "DCA_v4_Chain", "DCA_v4_ChainNoGates", "E1_GoldRelevant", "E2_GoldTypes",
     }
     for method, conditions in main.CONDITIONS_BY_METHOD.items():
         assert set(conditions) <= registered, method

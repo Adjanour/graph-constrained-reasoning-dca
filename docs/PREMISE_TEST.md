@@ -112,6 +112,14 @@ Full usage: `bash scripts/run_premise_test.sh --help`.
 
 Gap to read from `summary.json`:
 
+Use `rank1_answer_hit_pct` for first-answer accuracy and
+`beam_answer_hit_pct` for any-answer success across returned hypotheses.
+`legacy_raw_hit_pct` preserves the old full-completion score; the deprecated
+`hit_at_1` field is an alias for that old score, not rank-1 accuracy.
+See [the evaluation protocol](EVALUATION_METRICS.md#current-protocol-evaluation-version-2).
+E2 falls back to the full unfiltered trie when gold entities have no known
+types; such questions are decoded, not skipped, provided paths exist.
+
 - **E1 vs Baseline** → the headroom of relevance filtering at decode time.
 - **E2 vs Baseline** → the value of correct types (isolates the type lever from
   the range lever).
