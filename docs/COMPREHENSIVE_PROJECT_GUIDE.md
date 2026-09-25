@@ -683,9 +683,7 @@ def type_gate(self, entity_name, answer_types, hop, max_hop):
 
 ```python
 def range_gate(self, relation, tail_entity):
-    rel_schema = self._mined_schema.get(relation)
-    if rel_schema is None:
-        rel_schema = self._schema.get(relation)
+    rel_schema = self._schema.get(relation)
     if rel_schema is None:       # Unknown schema: allow
         return True
     range_types = rel_schema.get("range", frozenset())
@@ -696,6 +694,10 @@ def range_gate(self, relation, tail_entity):
         return True
     return bool(etypes & range_types)  # Set intersection check
 ```
+
+`_schema` is curated Freebase evidence plus an optional schema learned on a
+disjoint training split. Candidate edges never contribute range evidence for
+the same subgraph they are filtering.
 
 **Example:**
 ```

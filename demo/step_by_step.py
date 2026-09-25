@@ -142,8 +142,7 @@ def replay(data, pred_baseline, pred_v1, pred_v2, idx, oracle):
         ans_types = oracle.infer_answer_types_from_paths(all_paths)
     print(f"  Answer types: {BOLD}{ans_types if ans_types else '(empty)'}{RESET}")
     print(f"  Entity types known: {len(oracle._entity_types)}")
-    print(f"  Hand-curated schema: {len(oracle._schema)} relations")
-    print(f"  Auto-mined schema:   {len(oracle._mined_schema)} relations")
+    print(f"  Independent schema:  {len(oracle._schema)} relations")
     wait()
 
     # ── Step 4 ──

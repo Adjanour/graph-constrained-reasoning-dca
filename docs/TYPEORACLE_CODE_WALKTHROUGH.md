@@ -107,8 +107,8 @@ Output: TypeOracle instance
      ELIF r == "freebase.type_profile.strict_included_types" AND t ≠ "Topic":
        entity_types[h].add(t)
 3. Freeze each entity's type set → frozenset
-4. mined ← mine_relation_schema(graph_triples, entity_types)
-5. RETURN TypeOracle(entity_types, _RELATION_SCHEMA, mined)
+4. schema ← curated schema, optionally overlaid with a training-only artifact
+5. RETURN TypeOracle(entity_types, schema)
 ```
 
 ### Time Complexity
@@ -117,49 +117,23 @@ Let `T` = number of triples, `E` = number of unique entities.
 
 - Step 2: O(T) — single pass over triples
 - Step 3: O(E) — freeze each entity's types
-- Step 4: O(T) — single pass (see §4)
 - **Total: O(T)**
 
 For WebQSP: T ≈ 5,000-50,000 triples per question → construction takes <1ms.
 
 ---
 
-## 4. Schema Mining: `_mine_relation_schema()`
+## 4. Independent Schema Evidence
 
-```python
-@staticmethod
-def _mine_relation_schema(
-    graph_triples: List[List[str]],
-    entity_type_map: Dict[str, FrozenSet[str]],
-) -> Dict[str, Dict[str, FrozenSet[str]]]:
-```
+`TypeOracle.learn_relation_schema(training_graphs, min_support)` can build a
+domain/range artifact from training graphs only. A type enters a relation field
+after reaching the support threshold. `workflow/build_relation_schema.py`
+serializes that artifact with its dataset, split, and support provenance; pass
+it to evaluation through `--relation-schema`.
 
-### Algorithm
-
-```
-Input:  graph_triples, entity_type_map
-Output: mined schema {relation → {domain: frozenset, range: frozenset}}
-
-1. mined ← empty dict of {relation → {domain: set, range: set}}
-2. FOR each (h, r, t) in graph_triples:
-     IF r is a schema predicate (common.topic.*, type.*, etc.):
-       SKIP
-     h_types ← entity_type_map.get(h, empty)
-     t_types ← entity_type_map.get(t, empty)
-     IF h_types ≠ ∅:  mined[r].domain ∪= h_types
-     IF t_types ≠ ∅:  mined[r].range  ∪= t_types
-3. FOR each relation in mined:
-     Freeze domain and range sets → frozenset
-4. RETURN mined (only relations with non-empty domain or range)
-```
-
-### Why This Works
-
-For a triple `(Jamaica, location.country.languages_spoken, Jamaican English)`:
-- `Jamaica` has types `{Country, Location}` → mined schema records these as the **domain** of `location.country.languages_spoken`
-- `Jamaican English` has types `{Human Language}` → mined schema records this as the **range**
-
-After processing all triples, each relation's domain/range reflects the **actual usage patterns** in the subgraph — more specific than Freebase's theoretical type hierarchy.
+The candidate subgraph only supplies entity type evidence. It never supplies a
+relation range for itself, because that would make every observed edge validate
+its own tail type.
 
 ### Schema Predicate Filtering
 
@@ -180,7 +154,7 @@ def _is_schema_predicate(r: str) -> bool:
     return False
 ```
 
-Skips 17 explicit predicates + any `type.*` + `base.*schema*`. This prevents metadata triples from polluting the mined domain/range.
+Skips 17 explicit predicates + any `type.*` + `base.*schema*`. This prevents metadata triples from entering a training schema.
 
 ### Time Complexity
 
@@ -300,9 +274,7 @@ def type_gate(
 
 ```python
 def range_gate(self, relation: str, tail_entity: str) -> bool:
-    rel_schema = self._mined_schema.get(relation)   # check mined first
-    if rel_schema is None:
-        rel_schema = self._schema.get(relation)      # fall back to hand-curated
+    rel_schema = self._schema.get(relation)          # independent evidence
     if rel_schema is None:
         return True                                   # unknown relation → allow
     range_types = rel_schema.get("range", frozenset())
@@ -449,7 +421,7 @@ def compute_type_irrelevance(
 | Operation | Time Complexity | Notes |
 |-----------|----------------|-------|
 | `from_graph()` | O(T) | T = number of triples |
-| `_mine_relation_schema()` | O(T) | Single pass over triples |
+| `learn_relation_schema()` | O(T) | Training-only offline preprocessing |
 | `infer_answer_types()` | O(Q) | Q = question length, P=18 patterns |
 | `infer_answer_types_from_paths()` | O(P × L) | P = paths, L = path length |
 | `type_gate()` | O(1) | Set intersection, bounded by type count |

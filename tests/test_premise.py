@@ -81,3 +81,39 @@ def test_resumed_run_reports_new_metrics_without_changing_legacy_score(tmp_path)
     assert metrics["legacy_raw_hit_pct"] == metrics["hit_at_1"] == 66.7
     assert metrics["legacy_raw_hits"] == metrics["hits"] == 2
     assert metrics["evaluation_version"] == 2
+
+
+def test_global_conservative_summary_aggregates_runtime_gate_diagnostics(tmp_path):
+    record = {
+        "id": "q1",
+        "prediction": "# Answer: Paris",
+        "ground_truth": ["Paris"],
+        "lazy_stats": {
+            "candidates_materialised": 7,
+            "frontier_builds": 2,
+            "gate_diagnostics": {
+                "range_evaluated": 4,
+                "range_blocked": 1,
+                "type_evaluated": 2,
+                "type_blocked": 0,
+                "type_soft_mismatches": 2,
+            },
+        },
+    }
+    path = tmp_path / "predictions_DCA_GlobalState_Conservative.jsonl"
+    path.write_text(json.dumps(record) + "\n")
+
+    metrics = experiment.run_condition(
+        model=None,
+        input_builder=None,
+        dataset=[record],
+        cond_name="DCA_GlobalState_Conservative",
+        ds_dir=tmp_path,
+        force_rerun=False,
+        index_len=2,
+        max_new_tokens=256,
+        sample_timeout_s=1,
+    )
+
+    assert metrics["avg_candidates_materialised"] == 7.0
+    assert metrics["gate_diagnostics"] == record["lazy_stats"]["gate_diagnostics"]

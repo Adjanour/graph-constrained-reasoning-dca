@@ -5,6 +5,8 @@ Covers the experiment-runner path without model weights: the runner must reach
 the baseline's so ``compute_hits`` scores both conditions identically.
 """
 
+import json
+
 import experiment
 import main
 from utils import PATH_END, PATH_START
@@ -47,9 +49,37 @@ def test_every_method_maps_to_registered_conditions():
         "GCR_Baseline", "DCA_v1_Static", "DCA_v2_Dynamic", "DCA_v2_NoGates",
         "DCA_v3_Lazy", "DCA_v3_NoGates",
         "DCA_v4_Chain", "DCA_v4_ChainNoGates", "E1_GoldRelevant", "E2_GoldTypes",
+        "DCA_GlobalState_Conservative",
     }
     for method, conditions in main.CONDITIONS_BY_METHOD.items():
         assert set(conditions) <= registered, method
+
+
+def test_conservative_method_keeps_global_state_controls_together():
+    assert main.CONDITIONS_BY_METHOD["global-conservative"] == [
+        "GCR_Baseline",
+        "DCA_v3_NoGates",
+        "DCA_GlobalState_Conservative",
+    ]
+
+
+def test_relation_schema_loader_accepts_training_schema_artifact(tmp_path):
+    artifact = tmp_path / "schema.json"
+    artifact.write_text(json.dumps({
+        "provenance": {"split": "train"},
+        "relations": {
+            "custom.relation": {"domain": ["Topic"], "range": ["Person"]},
+        },
+    }))
+
+    schema = main._load_relation_schema(artifact)
+
+    assert schema == {
+        "custom.relation": {
+            "domain": frozenset({"Topic"}),
+            "range": frozenset({"Person"}),
+        }
+    }
 
 
 def test_run_v3_produces_a_baseline_shaped_record(tokenizer, webqsp):

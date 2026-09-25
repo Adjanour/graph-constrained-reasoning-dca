@@ -73,6 +73,7 @@ New `--method` values:
 | `v3-nogates` | `DCA_v3_NoGates` |
 | `lazy` | `GCR_Baseline`, `DCA_v1_Static`, `DCA_v3_Lazy` |
 | `lazy-ablation` | the above plus `DCA_v3_NoGates` |
+| `global-conservative` | `GCR_Baseline`, `DCA_v3_NoGates`, `DCA_GlobalState_Conservative` |
 
 Full runs and Vast.ai launches work unchanged:
 
@@ -81,6 +82,21 @@ Full runs and Vast.ai launches work unchanged:
   --method lazy --datasets RoG-webqsp --full --run-name lazy1
 
 bash scripts/run_vast.sh --run-name lazy1 --datasets RoG-webqsp
+```
+
+`global-conservative` is the post-v2 experiment: it keeps v3's one global
+beam search, uses only independent range schema evidence for hard pruning, and
+treats question-derived terminal-type mismatches as soft diagnostics. Build an
+optional training-only schema before a run:
+
+```bash
+uv run python workflow/build_relation_schema.py \
+  --dataset RoG-webqsp --split train \
+  --output resources/schemas/webqsp_train_relation_schema.json
+
+./.venv/bin/python experiments/type_oracle_full/main.py \
+  --method global-conservative --datasets RoG-webqsp --max-samples 100 \
+  --relation-schema resources/schemas/webqsp_train_relation_schema.json
 ```
 
 ### Run `v3-nogates` first
@@ -111,6 +127,7 @@ Each v3 record carries a `lazy_stats` block:
 | `candidates_materialised` | Edges rendered into the constraint for this question |
 | `frontier_builds` | Frontiers built (one per distinct partial path reached) |
 | `anchors_visited` | Confirmed entity boundaries crossed |
+| `gate_diagnostics` | Range evidence evaluated/blocked and hard versus soft type outcomes |
 
 Compare `candidates_materialised` against the baseline's `n_paths_all` for the
 same question — that ratio is the scalability claim. The condition summary

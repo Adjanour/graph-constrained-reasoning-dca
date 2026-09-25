@@ -23,7 +23,8 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -408,17 +409,27 @@ def _is_schema_predicate(r: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class GateDecision:
+    """Inspectable outcome of one semantic gate."""
+
+    admit: bool
+    active: bool
+    source: str
+    reason: str
+    expected_types: FrozenSet[str] = frozenset()
+    entity_types: FrozenSet[str] = frozenset()
+
+
 class TypeOracle:
     """
     Purely symbolic type oracle using the Freebase ontology schema.
 
-    Two sources of relation domain/range information:
+    Relation domain/range evidence is independent of the candidate subgraph:
       1. Hand-curated ``_RELATION_SCHEMA`` (38 relations, high precision)
-      2. Auto-mined from actual data triples in the subgraph (full coverage)
+      2. Optional externally learned schema, which overrides curated entries
 
-    When ``from_graph()`` is called, it automatically mines relation schema
-    from the subgraph data, so ALL relations in the subgraph have at least
-    some domain/range information.
+    Candidate edges are never used to infer the schema that judges them.
 
     Usage
     -----
@@ -430,95 +441,115 @@ class TypeOracle:
         self,
         entity_type_map: Dict[str, FrozenSet[str]] | None = None,
         relation_schema: Dict[str, Dict[str, FrozenSet[str]]] | None = None,
-        mined_schema: Dict[str, Dict[str, FrozenSet[str]]] | None = None,
+        schema_sources: Dict[str, str] | None = None,
+        hard_type_gate: bool = True,
     ):
         self._entity_types: Dict[str, FrozenSet[str]] = entity_type_map or {}
-        self._schema: Dict[str, Dict[str, FrozenSet[str]]] = relation_schema or dict(
-            _RELATION_SCHEMA
-        )
-        self._mined_schema: Dict[str, Dict[str, FrozenSet[str]]] = mined_schema or {}
+        if relation_schema is None:
+            self._schema = dict(_RELATION_SCHEMA)
+            default_source = "curated"
+        else:
+            self._schema = relation_schema
+            default_source = "external"
+        self._schema_sources = schema_sources or {
+            relation: default_source for relation in self._schema
+        }
+        self._hard_type_gate = hard_type_gate
 
     # ------------------------------------------------------------------
     # Construction from raw graph
     # ------------------------------------------------------------------
 
     @classmethod
-    def from_graph(cls, graph_triples: List[List[str]]) -> "TypeOracle":
+    def from_graph(
+        cls,
+        graph_triples: List[List[str]],
+        relation_schema: Dict[str, Dict[str, FrozenSet[str]]] | None = None,
+        hard_type_gate: bool = True,
+    ) -> "TypeOracle":
         """
         Build a TypeOracle from a Freebase subgraph.
 
         Extracts:
           - Entity types from ``common.topic.notable_types`` triples
           - Entity type aliases from ``freebase.type_hints.included_types``
-          - **Relation domain/range** from actual data triples via type
-            aggregation (NEW — covers ALL relations, not just 38 hand-curated)
+          - Relation domain/range from the built-in curated schema plus an
+            optional schema learned from independent training data
 
         Parameters
         ----------
         graph_triples : list of [head, relation, tail]
             The raw graph from dataset["graph"]
         """
-        entity_types: Dict[str, Set[str]] = defaultdict(set)
+        frozen = cls._entity_types_from_graph(graph_triples)
 
-        for h, r, t in graph_triples:
-            if r == "common.topic.notable_types":
-                entity_types[h].add(t)
-            elif r == "freebase.type_hints.included_types":
-                # "Topic" is a supertype of everything — skip
-                if t != "Topic":
-                    entity_types[h].add(t)
-            elif r == "freebase.type_profile.strict_included_types":
-                if t != "Topic":
-                    entity_types[h].add(t)
+        independent_schema = dict(_RELATION_SCHEMA)
+        schema_sources = {relation: "curated" for relation in independent_schema}
+        if relation_schema:
+            independent_schema.update(relation_schema)
+            schema_sources.update({relation: "external" for relation in relation_schema})
 
-        # Freeze
-        frozen: Dict[str, FrozenSet[str]] = {
-            e: frozenset(ts) for e, ts in entity_types.items()
-        }
-
-        # NEW: mine relation schema from data triples
-        mined = cls._mine_relation_schema(graph_triples, frozen)
-
-        return cls(entity_type_map=frozen, mined_schema=mined)
-
-    # ------------------------------------------------------------------
-    # Auto-mine relation schema from data triples
-    # ------------------------------------------------------------------
+        return cls(
+            entity_type_map=frozen,
+            relation_schema=independent_schema,
+            schema_sources=schema_sources,
+            hard_type_gate=hard_type_gate,
+        )
 
     @staticmethod
-    def _mine_relation_schema(
+    def _entity_types_from_graph(
         graph_triples: List[List[str]],
-        entity_type_map: Dict[str, FrozenSet[str]],
+    ) -> Dict[str, FrozenSet[str]]:
+        entity_types: Dict[str, Set[str]] = defaultdict(set)
+        for head, relation, tail in graph_triples:
+            if relation == "common.topic.notable_types":
+                entity_types[head].add(tail)
+            elif relation in {
+                "freebase.type_hints.included_types",
+                "freebase.type_profile.strict_included_types",
+            } and tail != "Topic":
+                entity_types[head].add(tail)
+        return {entity: frozenset(types) for entity, types in entity_types.items()}
+
+    @classmethod
+    def learn_relation_schema(
+        cls,
+        training_graphs: Iterable[List[List[str]]],
+        min_support: int = 3,
     ) -> Dict[str, Dict[str, FrozenSet[str]]]:
+        """Learn a conservative relation schema from training graphs only.
+
+        A type enters a relation's domain or range only after appearing on at
+        least ``min_support`` distinct training edges. This schema must be
+        supplied separately to ``from_graph`` at evaluation time; the graph
+        being decoded is never included here.
         """
-        Infer relation domain/range from actual data triples in the subgraph.
+        if min_support < 1:
+            raise ValueError("min_support must be at least one")
 
-        For each non-schema triple ``(h, r, t)``, looks up the entity types
-        of ``h`` (→ domain) and ``t`` (→ range) and aggregates them per
-        relation.  The result is a schema dict in the same format as
-        ``_RELATION_SCHEMA``.
-
-        This covers **all** relations in the subgraph, not just 38 hand-curated
-        ones.  The mined ranges reflect actual usage patterns rather than
-        Freebase's theoretical type hierarchy, so they tend to be *more*
-        specific and more useful for filtering.
-        """
-        mined: Dict[str, Dict[str, set]] = defaultdict(lambda: {"domain": set(), "range": set()})
-
-        for h, r, t in graph_triples:
-            if _is_schema_predicate(r):
-                continue
-            h_types = entity_type_map.get(h, frozenset())
-            t_types = entity_type_map.get(t, frozenset())
-            if h_types:
-                mined[r]["domain"].update(h_types)
-            if t_types:
-                mined[r]["range"].update(t_types)
+        counts: Dict[str, Dict[str, Dict[str, int]]] = defaultdict(
+            lambda: {"domain": defaultdict(int), "range": defaultdict(int)}
+        )
+        for graph_triples in training_graphs:
+            entity_types = cls._entity_types_from_graph(graph_triples)
+            for head, relation, tail in graph_triples:
+                if _is_schema_predicate(relation):
+                    continue
+                for type_name in entity_types.get(head, frozenset()):
+                    counts[relation]["domain"][type_name] += 1
+                for type_name in entity_types.get(tail, frozenset()):
+                    counts[relation]["range"][type_name] += 1
 
         return {
-            r: {"domain": frozenset(d["domain"]), "range": frozenset(d["range"])}
-            for r, d in mined.items()
-            if d["domain"] or d["range"]
+            relation: {
+                field: frozenset(
+                    type_name
+                    for type_name, count in values.items()
+                    if count >= min_support
+                )
+                for field, values in fields.items()
+            }
+            for relation, fields in counts.items()
         }
 
     # ------------------------------------------------------------------
@@ -595,6 +626,48 @@ class TypeOracle:
     # Gate 1: Answer type gate (terminal hop only)
     # ------------------------------------------------------------------
 
+    def type_decision(
+        self,
+        entity_name: str,
+        answer_types: FrozenSet[str],
+        hop: int,
+        max_hop: int,
+    ) -> GateDecision:
+        """Return the terminal-type signal and the configured hard action."""
+        if hop < max_hop:
+            return GateDecision(True, False, "none", "intermediate_hop")
+        if not answer_types:
+            return GateDecision(True, False, "none", "missing_answer_types")
+
+        entity_types = self._entity_types.get(entity_name, frozenset())
+        if not entity_types:
+            return GateDecision(
+                True,
+                False,
+                "question_type",
+                "missing_entity_types",
+                expected_types=answer_types,
+            )
+
+        compatible = bool(entity_types & answer_types)
+        if compatible:
+            return GateDecision(
+                True,
+                True,
+                "question_type",
+                "compatible_types",
+                expected_types=answer_types,
+                entity_types=entity_types,
+            )
+        return GateDecision(
+            not self._hard_type_gate,
+            True,
+            "question_type",
+            "incompatible_types" if self._hard_type_gate else "incompatible_types_soft",
+            expected_types=answer_types,
+            entity_types=entity_types,
+        )
+
     def type_gate(
         self,
         entity_name: str,
@@ -610,50 +683,58 @@ class TypeOracle:
         If entity has no recorded types: allow (conservative).
         If answer_types is empty (no pattern matched): allow.
         """
-        if hop < max_hop:
-            return True
-        if not answer_types:
-            return True
-
-        etypes = self._entity_types.get(entity_name, frozenset())
-        if not etypes:
-            return True
-
-        return bool(etypes & answer_types)
+        return self.type_decision(entity_name, answer_types, hop, max_hop).admit
 
     # ------------------------------------------------------------------
     # Gate 2: Property range gate
     # ------------------------------------------------------------------
+
+    def range_decision(self, relation: str, tail_entity: str) -> GateDecision:
+        """Return an inspectable conservative range decision."""
+        rel_schema = self._schema.get(relation)
+        if rel_schema is None:
+            return GateDecision(True, False, "none", "missing_relation_schema")
+
+        source = self._schema_sources.get(relation, "external")
+        range_types = rel_schema.get("range", frozenset())
+        if not range_types:
+            return GateDecision(True, False, source, "missing_range_types")
+
+        entity_types = self._entity_types.get(tail_entity, frozenset())
+        if not entity_types:
+            return GateDecision(
+                True,
+                False,
+                source,
+                "missing_entity_types",
+                expected_types=range_types,
+            )
+
+        admit = bool(entity_types & range_types)
+        return GateDecision(
+            admit,
+            True,
+            source,
+            "compatible_types" if admit else "incompatible_types",
+            expected_types=range_types,
+            entity_types=entity_types,
+        )
 
     def range_gate(self, relation: str, tail_entity: str) -> bool:
         """
         Check whether tail_entity's type is compatible with the
         relation's declared range.
 
-        Checks two sources in order:
+        Checks independent evidence in order:
           1. Hand-curated ``_RELATION_SCHEMA`` (38 relations, authoritative)
-          2. Auto-mined schema from data triples (all relations, data-driven)
+          2. An optional schema learned from a disjoint training split
 
         Returns True if:
           - relation not in any known schema (conservative)
           - tail entity has no recorded types (conservative)
           - tail entity types intersect the relation's range
         """
-        rel_schema = self._mined_schema.get(relation)
-        if rel_schema is None:
-            rel_schema = self._schema.get(relation)
-        if rel_schema is None:
-            return True
-
-        range_types = rel_schema.get("range", frozenset())
-        if not range_types:
-            return True
-
-        etypes = self._entity_types.get(tail_entity, frozenset())
-        if not etypes:
-            return True
-
-        return bool(etypes & range_types)
+        return self.range_decision(relation, tail_entity).admit
 
     # ------------------------------------------------------------------
     # Combined admission check
@@ -685,6 +766,78 @@ class TypeOracle:
             return False
 
         return True
+
+    def audit_paths(
+        self,
+        paths: List[List[Tuple[str, str, str]]],
+        gold_entities: Set[str],
+        answer_types: FrozenSet[str],
+    ) -> dict:
+        """Measure independent and combined gate effects on candidate paths."""
+        n_gold = sum(
+            1 for path in paths if path and path[-1][2] in gold_entities
+        )
+        counts = {
+            "range": {"blocked_paths": 0, "blocked_gold_paths": 0},
+            "type": {"blocked_paths": 0, "blocked_gold_paths": 0},
+            "combined": {"blocked_paths": 0, "blocked_gold_paths": 0},
+        }
+        range_by_source: Dict[str, Dict[str, int]] = defaultdict(
+            lambda: {"blocked_paths": 0, "blocked_gold_paths": 0}
+        )
+        soft_type_mismatches = 0
+        soft_type_gold_mismatches = 0
+
+        for path in paths:
+            if not path:
+                continue
+            is_gold = path[-1][2] in gold_entities
+            range_blocks = []
+            for _, relation, tail in path:
+                decision = self.range_decision(relation, tail)
+                if not decision.admit:
+                    range_blocks.append(decision)
+
+            type_decision = self.type_decision(
+                path[-1][2], answer_types, len(path), len(path)
+            )
+            range_blocked = bool(range_blocks)
+            type_blocked = not type_decision.admit
+            type_mismatch = type_decision.reason.startswith("incompatible_types")
+
+            if range_blocked:
+                counts["range"]["blocked_paths"] += 1
+                counts["range"]["blocked_gold_paths"] += int(is_gold)
+                for source in {decision.source for decision in range_blocks}:
+                    range_by_source[source]["blocked_paths"] += 1
+                    range_by_source[source]["blocked_gold_paths"] += int(is_gold)
+            if type_blocked:
+                counts["type"]["blocked_paths"] += 1
+                counts["type"]["blocked_gold_paths"] += int(is_gold)
+            if range_blocked or type_blocked:
+                counts["combined"]["blocked_paths"] += 1
+                counts["combined"]["blocked_gold_paths"] += int(is_gold)
+            if type_mismatch and not type_blocked:
+                soft_type_mismatches += 1
+                soft_type_gold_mismatches += int(is_gold)
+
+        for gate_counts in counts.values():
+            gate_counts["gold_fnr"] = round(
+                gate_counts["blocked_gold_paths"] / max(1, n_gold), 6
+            )
+        for source_counts in range_by_source.values():
+            source_counts["gold_fnr"] = round(
+                source_counts["blocked_gold_paths"] / max(1, n_gold), 6
+            )
+
+        return {
+            "n_paths": len(paths),
+            "n_gold_paths": n_gold,
+            **counts,
+            "range_by_source": dict(range_by_source),
+            "soft_type_mismatch_paths": soft_type_mismatches,
+            "soft_type_mismatch_gold_paths": soft_type_gold_mismatches,
+        }
 
 
 # ---------------------------------------------------------------------------

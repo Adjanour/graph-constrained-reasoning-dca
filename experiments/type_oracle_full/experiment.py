@@ -12,7 +12,7 @@ import os
 import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 import networkx as nx
 
@@ -46,7 +46,14 @@ from utils import (
 
 # Conditions that materialise the constraint at the frontier and so never
 # read ``PrepCache.all_paths``.
-LAZY_CONDITIONS = ("DCA_v3_Lazy", "DCA_v3_NoGates", "DCA_v4_Chain", "DCA_v4_ChainNoGates")
+LAZY_CONDITIONS = (
+    "DCA_v3_Lazy",
+    "DCA_v3_NoGates",
+    "DCA_v4_Chain",
+    "DCA_v4_ChainNoGates",
+    "DCA_GlobalState_Conservative",
+)
+CONSERVATIVE_CONDITIONS = ("DCA_GlobalState_Conservative",)
 
 
 # ---------------------------------------------------------------------------
@@ -72,7 +79,14 @@ class PrepCache:
     tokenized: List[List[int]]  # list of token ID sequences (no EOS yet)
 
     @classmethod
-    def build(cls, data: dict, index_len: int, enumerate_paths: bool = True) -> "PrepCache":
+    def build(
+        cls,
+        data: dict,
+        index_len: int,
+        enumerate_paths: bool = True,
+        hard_type_gate: bool = True,
+        relation_schema: Dict[str, Dict[str, FrozenSet[str]]] | None = None,
+    ) -> "PrepCache":
         """Build a PrepCache from a single question's data dict.
 
         ``enumerate_paths=False`` skips the DFS.  The lazy conditions never
@@ -82,7 +96,11 @@ class PrepCache:
         """
         qid = data["id"]
         nx_graph = graph_utils.build_graph(data["graph"], undirected=False)
-        oracle = TypeOracle.from_graph(data["graph"])
+        oracle = TypeOracle.from_graph(
+            data["graph"],
+            hard_type_gate=hard_type_gate,
+            relation_schema=relation_schema,
+        )
         if enumerate_paths:
             all_paths = graph_utils.dfs(nx_graph, data.get("q_entity", []), index_len)
         else:
@@ -238,6 +256,43 @@ def compute_hits(preds):
     return hits
 
 
+def aggregate_gate_audits(audits: List[dict]) -> dict:
+    """Aggregate gate-level path loss using one gold-path denominator."""
+    summary = {
+        "n_paths": 0,
+        "n_gold_paths": 0,
+        "range": {"blocked_paths": 0, "blocked_gold_paths": 0},
+        "type": {"blocked_paths": 0, "blocked_gold_paths": 0},
+        "combined": {"blocked_paths": 0, "blocked_gold_paths": 0},
+        "range_by_source": {},
+        "soft_type_mismatch_paths": 0,
+        "soft_type_mismatch_gold_paths": 0,
+    }
+    for audit in audits:
+        summary["n_paths"] += audit.get("n_paths", 0)
+        summary["n_gold_paths"] += audit.get("n_gold_paths", 0)
+        for gate in ("range", "type", "combined"):
+            for field in ("blocked_paths", "blocked_gold_paths"):
+                summary[gate][field] += audit.get(gate, {}).get(field, 0)
+        for source, counts in audit.get("range_by_source", {}).items():
+            target = summary["range_by_source"].setdefault(
+                source, {"blocked_paths": 0, "blocked_gold_paths": 0}
+            )
+            for field in ("blocked_paths", "blocked_gold_paths"):
+                target[field] += counts.get(field, 0)
+        for field in ("soft_type_mismatch_paths", "soft_type_mismatch_gold_paths"):
+            summary[field] += audit.get(field, 0)
+
+    denominator = max(1, summary["n_gold_paths"])
+    for gate in ("range", "type", "combined"):
+        summary[gate]["gold_fnr"] = round(
+            summary[gate]["blocked_gold_paths"] / denominator, 6
+        )
+    for counts in summary["range_by_source"].values():
+        counts["gold_fnr"] = round(counts["blocked_gold_paths"] / denominator, 6)
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Trace output — matches step_by_step.py format
 # ---------------------------------------------------------------------------
@@ -308,8 +363,7 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
             answer_types = oracle.infer_answer_types_from_paths(prep.all_paths)
     print(f"  Answer types: {BOLD}{answer_types if answer_types else '(empty)'}{RESET}")
     print(f"  Entity types known: {len(oracle._entity_types)}")
-    print(f"  Hand-curated schema: {len(oracle._schema)} relations")
-    print(f"  Auto-mined schema:   {len(oracle._mined_schema)} relations")
+    print(f"  Independent schema: {len(oracle._schema)} relations")
 
     # ── Step 4: DFS Path Enumeration ──
     heading("STEP 4: DFS Path Enumeration (all paths)")
@@ -479,6 +533,11 @@ def _run_v1(model, input_builder, data, qid, cond_name, prep, **_kwargs):
         extra={
             "n_paths_all": len(prep.all_paths),
             "n_paths_filtered": len(filtered_paths),
+            "gate_audit": prep.oracle.audit_paths(
+                prep.all_paths,
+                gold_entities=set(data.get("a_entity") or data.get("answer", [])),
+                answer_types=answer_types,
+            ),
         },
     )
     return result, True
@@ -658,6 +717,7 @@ def run_condition(
     trace=False,
     collect_metrics=False,
     gates_enabled=True,
+    relation_schema=None,
 ):
     """Run a single condition and return a metrics dict."""
     pred_path = ds_dir / f"predictions_{cond_name}.jsonl"
@@ -693,6 +753,7 @@ def run_condition(
         "DCA_v3_NoGates": _run_v3,
         "DCA_v4_Chain": _run_v4,
         "DCA_v4_ChainNoGates": _run_v4,
+        "DCA_GlobalState_Conservative": _run_v3,
         "E1_GoldRelevant": _run_gold_relevant,
         "E2_GoldTypes": _run_gold_types,
     }
@@ -709,7 +770,13 @@ def run_condition(
                 continue
 
             t_sample = time.time()
-            prep = PrepCache.build(d, index_len, enumerate_paths=cond_name not in LAZY_CONDITIONS)
+            prep = PrepCache.build(
+                d,
+                index_len,
+                enumerate_paths=cond_name not in LAZY_CONDITIONS,
+                hard_type_gate=cond_name not in CONSERVATIVE_CONDITIONS,
+                relation_schema=relation_schema,
+            )
 
             # Per-question graph stats
             from ablation_metrics import compute_graph_stats
@@ -780,9 +847,23 @@ def run_condition(
     if cond_name in LAZY_CONDITIONS and n > 0:
         cands = [p.get("lazy_stats", {}).get("candidates_materialised", 0) for p in preds]
         fronts = [p.get("lazy_stats", {}).get("frontier_builds", 0) for p in preds]
+        gate_fields = (
+            "range_evaluated",
+            "range_blocked",
+            "type_evaluated",
+            "type_blocked",
+            "type_soft_mismatches",
+        )
         path_info = {
             "avg_candidates_materialised": round(sum(cands) / n, 1),
             "avg_frontier_builds": round(sum(fronts) / n, 1),
+            "gate_diagnostics": {
+                field: sum(
+                    p.get("lazy_stats", {}).get("gate_diagnostics", {}).get(field, 0)
+                    for p in preds
+                )
+                for field in gate_fields
+            },
         }
     elif cond_name == "DCA_v1_Static" and n > 0:
         total_all = sum(p.get("n_paths_all", 0) for p in preds)
@@ -791,6 +872,9 @@ def run_condition(
             "total_paths_all": total_all,
             "total_paths_filtered": total_filt,
             "reduction_pct": round((1 - total_filt / max(1, total_all)) * 100, 1),
+            "gate_audit": aggregate_gate_audits(
+                [p.get("gate_audit", {}) for p in preds]
+            ),
         }
     elif cond_name in ("E1_GoldRelevant", "E2_GoldTypes") and n > 0:
         total_all = sum(p.get("n_paths_all", 0) for p in preds)

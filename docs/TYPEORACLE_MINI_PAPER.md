@@ -72,8 +72,8 @@ deterministic gates, evaluated per candidate edge in O(1):
 
 - A fully symbolic, dependency-free (Python stdlib) constraint oracle over Freebase
   ontological metadata, with conservative fallback semantics (§4).
-- Automatic mining of relation domain/range schemas from data triples, extending
-  coverage from 38 hand-curated relations to *all* relations in a subgraph (§4.4).
+- An independently learned relation schema: range evidence comes from a
+  disjoint training split, never from the candidate subgraph it judges (§4.4).
 - Formal metric definitions — Structural Irrelevance Rate (SIR) and False Negative
   Rate (FNR) — measured on the full WebQSP test set (§6–7).
 - A downstream evaluation isolating the oracle's decode-time effect, and an oracle
@@ -187,23 +187,26 @@ used as a fallback when the regex path returns ∅; the trade-off is that it is
 circular (it re-describes the candidate set rather than constraining it), so its
 use is restricted to fallback.
 
-### 4.4 Relation schema: curated + mined
+### 4.4 Relation schema: curated + independently learned
 
-Relation ranges come from two sources, checked in priority order:
+Relation ranges come from two independent sources. An external training schema
+overrides a curated entry when supplied:
 
 1. **Hand-curated schema (`_RELATION_SCHEMA`, 38 relations).** Authoritative
    domain/range pairs for the most common WebQSP/CWQ relations, e.g.
    `people.person.nationality: Person → Location`,
    `film.film.directed_by: Creative Work → Person`,
    `location.country.languages_spoken: Location → Language`.
-2. **Auto-mined schema (any relation).** `_mine_relation_schema` aggregates, for
-   every non-schema triple (h, r, t), the observed types of h into `domain(r)`
-   and of t into `range(r)`. Nine metadata predicates
-   (`common.topic.notable_types`, `rdf-schema#domain`, `type.property.expected_type`,
-   `type.type.properties`, etc.) are excluded via `_SCHEMA_PREDICATES`.
-   This yields a schema for **every** relation in the subgraph, reflecting actual
-   usage rather than Freebase's theoretical hierarchy — mined ranges are typically
-   narrower and more discriminative than declared ones.
+2. **Training schema (any observed training relation).**
+   `TypeOracle.learn_relation_schema` counts typed heads and tails only in a
+   dataset's training split; a type needs configurable support before entering
+   a relation's domain or range. `workflow/build_relation_schema.py` writes a
+   provenance-carrying JSON artifact, supplied to evaluation with
+   `--relation-schema`. The evaluation subgraph is never part of this fit.
+
+Learning a range from the same candidate edges that it filters is invalid: each
+edge inserts its own tail type into the admitted set and therefore approves
+itself. The earlier local-mining design was removed for this reason.
 
 ### 4.5 The two gates
 
@@ -214,8 +217,8 @@ glue, not answers, and the DFS hop count is known a priori). Pass conditions
 `hop < max_hop`, `𝒯(q) = ∅` (no pattern matched), or `types(e) = ∅` (untyped
 entity) ⇒ admit. Otherwise admit iff `types(e) ∩ 𝒯(q) ≠ ∅`.
 
-**Gate 2 — `range_gate(relation, tail)`.** Look up the relation's range (mined
-first, then curated; unknown relation ⇒ admit). Pass if `range = ∅` or
+**Gate 2 — `range_gate(relation, tail)`.** Look up the relation's independent
+range (training schema, then curated; unknown relation ⇒ admit). Pass if `range = ∅` or
 `types(tail) = ∅`; otherwise admit iff `types(tail) ∩ range ≠ ∅`.
 
 **Combined:** `is_admissible(relation, tail, 𝒯(q), hop, max_hop) = type_gate ∧ range_gate`.
@@ -235,13 +238,13 @@ DFS from `Jamaica` (types: `Country`, `Location`):
   `Location`, tail `City/Town/Village` ⊂ `Location` ✓ at hop 1; at terminal hop
   the type gate blocks (`Location` ∩ `Language` = ∅). **Blocked.**
 - `Jamaica → location.statistical_region.population → …` — range unknown in
-  curated schema but mined range applies; terminal types are numeric/literal-ish,
-  blocked at terminal hop by the type gate. **Blocked.**
+  both independent sources, so the range gate admits conservatively; any
+  terminal-type decision is reported separately. **Not hard-pruned by range.**
 
 ## 5. Formal Properties
 
-**Complexity.** Preprocessing (`from_graph`) is a single pass over the subgraph:
-O(|E|) with hash-set aggregation; the mined schema adds one more pass. Per-edge
+**Complexity.** Per-question preprocessing (`from_graph`) is a single pass over
+the subgraph for entity types. The training schema is built once off-line. Per-edge
 evaluation is two dict lookups and one or two frozenset intersections: O(1)
 amortized (intersection cost bounded by the smaller set, in practice < 10
 elements per side after family-grouping). Filtering 4.1M paths on the full WebQSP
@@ -388,14 +391,10 @@ Four failure modes, ordered by measured impact:
 3. **Typing sparsity and error.** `notable_types` records the *most notable*
    type, not the exhaustive set; untyped entities are admitted (D3), but
    entities *typed* against intuition (a person notable as `Author` when the
-   question wants `Politician`) produce FNR. The mined schema partially
-   mitigates this by reflecting observed usage.
-4. **Mined-schema feedback.** The auto-mined range of r aggregates types of
-   entities already connected by r in this subgraph — it cannot exclude a tail
-   type the gold path legitimately uses. For any relation r used by a gold path
-   with terminal type t, t ∈ range(r), so the range gate never blocks *that*
-   gold path (it can still mislead on wrong paths whose types coincidentally
-   match).
+   question wants `Politician`) produce FNR.
+4. **Schema coverage and shift.** A relation or type absent from the independent
+   schema passes conservatively. The run records schema provenance and range-
+   gate FNR so coverage is measured rather than assumed.
 
 ## 9. Variants and Ablations
 

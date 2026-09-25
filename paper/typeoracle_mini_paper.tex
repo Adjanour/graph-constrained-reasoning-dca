@@ -234,9 +234,10 @@ the regex path returns the empty set. The trade-off is that it is circular (it
 re-describes the candidate set rather than constraining it), so its use is
 restricted to fallback.
 
-\subsection{Relation schema: curated + mined}
+\subsection{Relation schema: curated + independently learned}
 
-Relation ranges come from two sources, checked in priority order:
+Relation ranges come from two independent sources. An external training schema
+overrides a curated entry when supplied:
 \begin{enumerate}
 \item \textbf{Hand-curated schema (\texttt{\_RELATION\_SCHEMA}, 38 relations).}
 Authoritative domain/range pairs for the most common WebQSP/CWQ relations, e.g.\
@@ -244,16 +245,17 @@ Authoritative domain/range pairs for the most common WebQSP/CWQ relations, e.g.\
 \texttt{film.film.directed\_by}: \texttt{Creative Work} $\to$ \texttt{Person};
 \texttt{location.country.languages\_spoken}: \texttt{Location} $\to$
 \texttt{Language}.
-\item \textbf{Auto-mined schema (any relation).} \texttt{\_mine\_relation\_schema}
-aggregates, for every non-schema triple $(h, r, t)$, the observed types of $h$
-into $\mathrm{domain}(r)$ and of $t$ into $\range(r)$. Nine metadata predicates
-(\texttt{common.topic.notable\_types}, \texttt{rdf-schema\#domain},
-\texttt{type.property.expected\_type}, \texttt{type.type.properties}, etc.) are
-excluded via \texttt{\_SCHEMA\_PREDICATES}. This yields a schema for
-\emph{every} relation in the subgraph, reflecting actual usage rather than
-Freebase's theoretical hierarchy; mined ranges are typically narrower and more
-discriminative than declared ones.
+\item \textbf{Training schema (any observed training relation).}
+\texttt{TypeOracle.learn\_relation\_schema} counts typed heads and tails only
+in a dataset's training split; a type needs configurable support before entering
+a relation's domain or range. \texttt{workflow/build\_relation\_schema.py}
+writes a provenance-carrying JSON artifact, supplied to evaluation with
+\texttt{--relation-schema}. The evaluation subgraph is never part of this fit.
 \end{enumerate}
+
+Learning a range from the same candidate edges that it filters is invalid: each
+edge inserts its own tail type into the admitted set and therefore approves
+itself.
 
 \subsection{The two gates}
 
@@ -264,8 +266,8 @@ a priori. Conservative pass conditions: $\mathit{hop} < \mathit{max\_hop}$,
 $\Tq = \emptyset$ (no pattern matched), or $\types{e} = \emptyset$ (untyped
 entity) all admit. Otherwise admit iff $\types{e} \cap \Tq \neq \emptyset$.
 
-\textbf{Gate 2 (\texttt{range\_gate}).} Look up the relation's range (mined
-first, then curated; unknown relation $\Rightarrow$ admit). Pass if the range
+\textbf{Gate 2 (\texttt{range\_gate}).} Look up the relation's independent
+range (training schema, then curated; unknown relation $\Rightarrow$ admit). Pass if the range
 is empty or $\types{e} = \emptyset$; otherwise admit iff
 $\types{e} \cap \range(r) \neq \emptyset$.
 
@@ -282,9 +284,9 @@ $\Tq = \{\texttt{Language}\}$. DFS from \texttt{Jamaica} (types:
 
 \section{Formal Properties}
 
-\textbf{Complexity.} Preprocessing (\texttt{from\_graph}) is a single pass over
-the subgraph: $O(|E|)$ with hash-set aggregation; the mined schema adds one more
-pass. Per-edge evaluation is two dict lookups and one or two frozenset
+\textbf{Complexity.} Per-question preprocessing (\texttt{from\_graph}) is a
+single pass over the subgraph for entity types. The training schema is built
+once off-line. Per-edge evaluation is two dict lookups and one or two frozenset
 intersections: $O(1)$ amortized (intersection cost bounded by the smaller set,
 in practice fewer than 10 elements per side after family-grouping). Filtering
 4.1M paths on the full WebQSP test set runs on CPU in about 2 minutes (single
@@ -362,9 +364,8 @@ range = \texttt{Location}, tail \texttt{City/Town/Village} $\subset$
 blocks (\texttt{Location} $\cap$ \texttt{Language} $= \emptyset$).
 \textbf{Blocked.}
 \item \texttt{Jamaica -> location.statistical\_region.population -> ...}: range
-unknown in the curated schema but the mined range applies; terminal types are
-numeric/literal-ish, blocked at the terminal hop by the type gate.
-\textbf{Blocked.}
+unknown in both independent sources, so it passes conservatively; its
+terminal-type compatibility is recorded as a separate diagnostic.
 \end{itemize}
 
 
@@ -487,14 +488,10 @@ through.
 \item \textbf{Typing sparsity and error.} \texttt{notable\_types} records the
 \emph{most notable} type, not the exhaustive set; untyped entities are admitted
 (D3), but entities \emph{typed} against intuition (a person notable as
-\texttt{Author} when the question wants \texttt{Politician}) produce FNR. The
-mined schema partially mitigates this by reflecting observed usage.
-\item \textbf{Mined-schema feedback.} The auto-mined range of $r$ aggregates
-types of entities already connected by $r$ in this subgraph; it cannot exclude
-a tail type the gold path legitimately uses. For any relation $r$ used by a
-gold path with terminal type $t$, $t \in \range(r)$, so the range gate never
-blocks \emph{that} gold path (it can still mislead on wrong paths whose types
-coincidentally match).
+\texttt{Author} when the question wants \texttt{Politician}) produce FNR.
+\item \textbf{Schema coverage and shift.} A relation or type absent from the
+independent schema passes conservatively. The run records schema provenance and
+range-gate FNR so coverage is measured rather than assumed.
 \end{enumerate}
 
 \section{Variants and Ablations}

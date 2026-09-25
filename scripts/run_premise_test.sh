@@ -116,21 +116,18 @@ for cmd in ssh scp jq; do
 done
 
 cd "$PROJECT_ROOT"
-VASTAI=""
-if command -v uv &>/dev/null; then
-    if uv run vastai search offers "gpu_name=RTX_4090 num_gpus=1" --order dph --raw &>/dev/null 2>&1; then
-        VASTAI="uv run vastai"
-    elif uv run python -m vastai search offers "gpu_name=RTX_4090 num_gpus=1" --order dph --raw &>/dev/null 2>&1; then
-        VASTAI="uv run python -m vastai"
-    fi
-fi
-if [ -z "$VASTAI" ] && command -v vastai &>/dev/null; then
-    VASTAI="vastai"
-fi
-if [ -z "$VASTAI" ]; then
+vastai_cli() {
+    # The package has a console entry point but no ``python -m vastai``
+    # interface. Calling it this way avoids stale shebangs in moved venvs.
+    uv run python -c 'from vastai.vast import main; main()' "$@"
+}
+
+if ! vastai_cli search offers "gpu_name=RTX_4090 num_gpus=1" --order dph --raw \
+    &>/dev/null; then
     echo "ERROR: 'vastai' not found. → cd $(pwd) && uv pip install vastai && uv run vastai set api-key"
     exit 1
 fi
+VASTAI="vastai_cli"
 
 # ─── 1. Search for an offer ────────────────────────────────────────
 if [ -z "$OFFER_ID" ]; then

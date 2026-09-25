@@ -65,6 +65,9 @@ CONDITIONS_BY_METHOD = {
     "lazy-ablation": [
         "GCR_Baseline", "DCA_v1_Static", "DCA_v3_Lazy", "DCA_v3_NoGates",
     ],
+    "global-conservative": [
+        "GCR_Baseline", "DCA_v3_NoGates", "DCA_GlobalState_Conservative",
+    ],
     "v4-ablation": [
         "GCR_Baseline", "DCA_v1_Static", "DCA_v3_Lazy",
         "DCA_v4_Chain", "DCA_v4_ChainNoGates",
@@ -450,6 +453,12 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["RoG-webqsp", "RoG-cwq"],
     )
     parser.add_argument("--split", default="test")
+    parser.add_argument(
+        "--relation-schema",
+        type=Path,
+        default=None,
+        help="JSON schema built from a disjoint training split",
+    )
     parser.add_argument("--index-len", type=int, default=2)
     parser.add_argument("-k", type=int, default=10)
     parser.add_argument(
@@ -634,6 +643,19 @@ def _model_slug(model_path: str) -> str:
     return model_path.replace("/", "__").replace(":", "_")
 
 
+def _load_relation_schema(path: Path | None):
+    if path is None:
+        return None
+    payload = json.loads(path.read_text())
+    relations = payload.get("relations", payload)
+    return {
+        relation: {
+            field: frozenset(types) for field, types in fields.items()
+        }
+        for relation, fields in relations.items()
+    }
+
+
 def _run(args, output_base, gpu_name, vram_gb, capability):
     """Core experiment logic (called inside the lock).
 
@@ -647,6 +669,7 @@ def _run(args, output_base, gpu_name, vram_gb, capability):
     logger.info("Random seed: %d", args.seed)
 
     attn_impl = _resolve_attn_impl(args.attn_impl, capability)
+    relation_schema = _load_relation_schema(args.relation_schema)
 
     model_paths = args.model_path if isinstance(args.model_path, (list, tuple)) else [args.model_path]
 
@@ -655,6 +678,7 @@ def _run(args, output_base, gpu_name, vram_gb, capability):
         "data_path": args.data_path,
         "datasets": args.datasets,
         "split": args.split,
+        "relation_schema": str(args.relation_schema) if args.relation_schema else None,
         "index_len": args.index_len,
         "k": args.k,
         "gen_mode": args.gen_mode,
@@ -801,6 +825,7 @@ def _run(args, output_base, gpu_name, vram_gb, capability):
                         beam_size=args.beam_size,
                         trace=args.trace,
                         collect_metrics=args.collect_metrics,
+                        relation_schema=relation_schema,
                     )
                 except KeyboardInterrupt:
                     _write_summary(model_dir, all_summary)

@@ -240,6 +240,44 @@ def test_close_is_offered_before_the_hop_budget_is_spent(tokenizer, webqsp):
     assert end_id in constraint.get(prefix), "cannot stop before the hop budget"
 
 
+def test_conservative_constraint_reports_hard_range_and_soft_type_evidence(tokenizer):
+    question = {
+        "graph": [
+            ["A Film", "film.film.directed_by", "A Director"],
+            ["A Film", "film.film.directed_by", "A Place"],
+            ["A Director", "common.topic.notable_types", "Person"],
+            ["A Place", "common.topic.notable_types", "City/Town/Village"],
+        ],
+        "q_entity": ["A Film"],
+        "question": "Where was this film directed?",
+    }
+    graph = graph_utils.build_graph(question["graph"], undirected=False)
+    oracle = TypeOracle.from_graph(question["graph"], hard_type_gate=False)
+    constraint = LazyGraphConstraint(
+        tokenizer,
+        graph,
+        question["q_entity"],
+        oracle,
+        frozenset({"Location"}),
+        max_hops=2,
+    )
+
+    start_id = tokenizer.convert_tokens_to_ids(PATH_START)
+    constraint.get([start_id])
+    prefix = tokenizer(
+        f"{PATH_START}A Film -> film.film.directed_by -> A Director",
+        add_special_tokens=False,
+    ).input_ids
+    constraint.get(prefix)
+
+    stats = constraint.stats()["gate_diagnostics"]
+    assert stats["range_evaluated"] == 2
+    assert stats["range_blocked"] == 1
+    assert stats["type_evaluated"] == 1
+    assert stats["type_blocked"] == 0
+    assert stats["type_soft_mismatches"] == 1
+
+
 def test_no_dfs_is_performed(tokenizer, webqsp, monkeypatch):
     """The constraint must never enumerate the path set."""
     def explode(*args, **kwargs):
