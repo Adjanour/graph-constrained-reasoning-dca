@@ -2,7 +2,7 @@
 experiment.py — Metrics, per-condition runners, and dataset-level orchestration.
 
 - ``PrepCache`` — per-question precomputed graph, oracle, paths, tokenization
-- ``compute_hits`` — Hits@1 evaluation metric
+- ``compute_hits`` — legacy raw-completion hit count
 - ``_run_baseline`` / ``_run_v1`` / ``_run_v2`` / ``_run_v3`` — single-sample runners
 - ``run_condition`` — loops over a dataset for one condition, with checkpoint/resume
 """
@@ -12,7 +12,7 @@ import os
 import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 import networkx as nx
 
@@ -21,12 +21,14 @@ from approach3_symbolic.type_oracle import TypeOracle
 from src.utils.qa_utils import eval_hit, extract_topk_prediction, normalize
 
 from decoding import (
-    dca_v2_generate,
+    dca_legacy_stepwise_generate,
     run_chain_decoding,
     run_constrained_decoding,
     run_lazy_decoding,
 )
+from gate_policy import GateMode, coerce_gate_mode, path_admitted
 from invariants import check_all_invariants
+from evaluation import compute_answer_metrics
 from trie_utils import (
     build_filtered_trie,
     build_trie_from_token_ids,
@@ -43,9 +45,35 @@ from utils import (
     timeout,
 )
 
+GLOBAL_CHAIN_CONDITIONS = (
+    "DCA_v2_Global",
+    "DCA_v2_GlobalNoGates",
+    # Compatibility names for results produced before v2 became the canonical
+    # name of the global well-formed-chain decoder.
+    "DCA_v4_Chain",
+    "DCA_v4_ChainNoGates",
+)
+
 # Conditions that materialise the constraint at the frontier and so never
 # read ``PrepCache.all_paths``.
-LAZY_CONDITIONS = ("DCA_v3_Lazy", "DCA_v3_NoGates", "DCA_v4_Chain", "DCA_v4_ChainNoGates")
+LAZY_CONDITIONS = (
+    "DCA_v3_Lazy",
+    "DCA_v3_NoGates",
+    *GLOBAL_CHAIN_CONDITIONS,
+    "DCA_GlobalState_Conservative",
+)
+CONSERVATIVE_CONDITIONS = (
+    "DCA_GlobalState_Conservative",
+    "DCA_v2_Global",
+)
+
+# Constraint-component ablation: which subset of the TypeOracle gates is applied.
+# ``DCA_v1_Static`` (both) and ``GCR_Baseline`` (none) are the shared anchors.
+GATE_ABLATION_CONDITIONS = {
+    "DCA_RangeOnly": GateMode.RANGE,
+    "DCA_TypeOnly": GateMode.TYPE,
+    "DCA_v1_Static": GateMode.BOTH,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +99,14 @@ class PrepCache:
     tokenized: List[List[int]]  # list of token ID sequences (no EOS yet)
 
     @classmethod
-    def build(cls, data: dict, index_len: int, enumerate_paths: bool = True) -> "PrepCache":
+    def build(
+        cls,
+        data: dict,
+        index_len: int,
+        enumerate_paths: bool = True,
+        hard_type_gate: bool = True,
+        relation_schema: Dict[str, Dict[str, FrozenSet[str]]] | None = None,
+    ) -> "PrepCache":
         """Build a PrepCache from a single question's data dict.
 
         ``enumerate_paths=False`` skips the DFS.  The lazy conditions never
@@ -81,7 +116,11 @@ class PrepCache:
         """
         qid = data["id"]
         nx_graph = graph_utils.build_graph(data["graph"], undirected=False)
-        oracle = TypeOracle.from_graph(data["graph"])
+        oracle = TypeOracle.from_graph(
+            data["graph"],
+            hard_type_gate=hard_type_gate,
+            relation_schema=relation_schema,
+        )
         if enumerate_paths:
             all_paths = graph_utils.dfs(nx_graph, data.get("q_entity", []), index_len)
         else:
@@ -116,28 +155,85 @@ class PrepCache:
         return [ids + [eos] for ids in self.tokenized]
 
     def get_filtered_token_ids(
-        self, tokenizer, answer_types
+        self, tokenizer, answer_types, gate_mode=GateMode.BOTH
     ) -> Tuple[List[List[int]], List[list]]:
-        """Return filtered token IDs and filtered path tuples for v1.
+        """Return filtered token IDs and filtered path tuples.
 
-        Filters all_paths through TypeOracle gates, then tokenizes only
-        the surviving paths.
+        Filters all_paths through the TypeOracle gates selected by *gate_mode*,
+        then tokenizes only the surviving paths.
         """
-        filtered_paths = []
-        for p in self.all_paths:
-            admit = True
-            for _, rel, tail in p:
-                if not self.oracle.range_gate(rel, tail):
-                    admit = False
-                    break
-            if admit and p:
-                terminal = p[-1][2]
-                if not self.oracle.type_gate(
-                    terminal, answer_types, len(p), len(p)
-                ):
-                    admit = False
-            if admit:
-                filtered_paths.append(p)
+        filtered_paths = self._filtered_paths(answer_types, gate_mode)
+
+        if not filtered_paths:
+            return [], filtered_paths
+
+        filtered_strs = [graph_utils.path_to_string(p) for p in filtered_paths]
+        wrapped = [f"{PATH_START}{s}{PATH_END}" for s in filtered_strs]
+        tokenized = tokenizer(
+            wrapped, padding=False, add_special_tokens=False
+        ).input_ids
+        eos = tokenizer.eos_token_id
+        return [ids + [eos] for ids in tokenized], filtered_paths
+
+    def _filtered_paths(self, answer_types, gate_mode=GateMode.BOTH) -> List[list]:
+        """Apply the gates selected by *gate_mode*.
+
+        Default ``GateMode.BOTH`` reproduces the deployed v1 policy
+        (range gate every hop, type gate terminal).
+        """
+        mode = coerce_gate_mode(gate_mode)
+        return [
+            p for p in self.all_paths
+            if path_admitted(mode, self.oracle, p, answer_types)
+        ]
+
+    def get_gold_relevant_token_ids(
+        self, tokenizer
+    ) -> Tuple[List[List[int]], List[list]]:
+        """E1: keep only paths whose terminal entity is a gold answer entity.
+
+        This is the *perfect relevance filter* — the oracle upper bound on
+        ``filtering irrelevant paths helps accuracy''.  It removes every
+        path that cannot be correct and keeps every path that can be, so
+        it measures what relevance filtering *could* achieve at decode time
+        (subject to the answer being reachable within ``index_len`` hops).
+        """
+        gold_entities = set(self.data.get("a_entity", []))
+        filtered_paths = [p for p in self.all_paths if p and p[-1][2] in gold_entities]
+
+        if not filtered_paths:
+            return [], filtered_paths
+
+        filtered_strs = [graph_utils.path_to_string(p) for p in filtered_paths]
+        wrapped = [f"{PATH_START}{s}{PATH_END}" for s in filtered_strs]
+        tokenized = tokenizer(
+            wrapped, padding=False, add_special_tokens=False
+        ).input_ids
+        eos = tokenizer.eos_token_id
+        return [ids + [eos] for ids in tokenized], filtered_paths
+
+    def get_gold_type_token_ids(
+        self, tokenizer
+    ) -> Tuple[List[List[int]], List[list]]:
+        """E2: keep only paths whose terminal passes a gate over *gold-derived*
+        answer types.
+
+        Answer types are mined from the gold answer entities (``a_entity``),
+        not from a question regex — this is what a correct, complete ontology
+        would provide.  It tests whether *type* constraints help at all when
+        the types are right (FNR ~ 0 by construction: every gold terminal's
+        own types are in the gate set).  No range gate: isolates the type lever.
+        """
+        gold_types = set()
+        for ent in self.data.get("a_entity", []):
+            gold_types |= set(self.oracle.get_types(ent))
+        if not gold_types:
+            return self.get_all_token_ids(tokenizer), self.all_paths
+
+        filtered_paths = [
+            p for p in self.all_paths
+            if p and self.oracle.type_gate(p[-1][2], gold_types, len(p), len(p))
+        ]
 
         if not filtered_paths:
             return [], filtered_paths
@@ -157,7 +253,7 @@ class PrepCache:
 
 
 def compute_hits(preds):
-    """Compute Hits@1 using the repo's substring evaluator.
+    """Compute legacy raw-completion hits across all returned beams.
 
     Matches ``src.utils.qa_utils.eval_hit`` on the raw prediction string.
     """
@@ -171,6 +267,43 @@ def compute_hits(preds):
         if eval_hit(pred_str, answers):
             hits += 1
     return hits
+
+
+def aggregate_gate_audits(audits: List[dict]) -> dict:
+    """Aggregate gate-level path loss using one gold-path denominator."""
+    summary = {
+        "n_paths": 0,
+        "n_gold_paths": 0,
+        "range": {"blocked_paths": 0, "blocked_gold_paths": 0},
+        "type": {"blocked_paths": 0, "blocked_gold_paths": 0},
+        "combined": {"blocked_paths": 0, "blocked_gold_paths": 0},
+        "range_by_source": {},
+        "soft_type_mismatch_paths": 0,
+        "soft_type_mismatch_gold_paths": 0,
+    }
+    for audit in audits:
+        summary["n_paths"] += audit.get("n_paths", 0)
+        summary["n_gold_paths"] += audit.get("n_gold_paths", 0)
+        for gate in ("range", "type", "combined"):
+            for field in ("blocked_paths", "blocked_gold_paths"):
+                summary[gate][field] += audit.get(gate, {}).get(field, 0)
+        for source, counts in audit.get("range_by_source", {}).items():
+            target = summary["range_by_source"].setdefault(
+                source, {"blocked_paths": 0, "blocked_gold_paths": 0}
+            )
+            for field in ("blocked_paths", "blocked_gold_paths"):
+                target[field] += counts.get(field, 0)
+        for field in ("soft_type_mismatch_paths", "soft_type_mismatch_gold_paths"):
+            summary[field] += audit.get(field, 0)
+
+    denominator = max(1, summary["n_gold_paths"])
+    for gate in ("range", "type", "combined"):
+        summary[gate]["gold_fnr"] = round(
+            summary[gate]["blocked_gold_paths"] / denominator, 6
+        )
+    for counts in summary["range_by_source"].values():
+        counts["gold_fnr"] = round(counts["blocked_gold_paths"] / denominator, 6)
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -243,8 +376,7 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
             answer_types = oracle.infer_answer_types_from_paths(prep.all_paths)
     print(f"  Answer types: {BOLD}{answer_types if answer_types else '(empty)'}{RESET}")
     print(f"  Entity types known: {len(oracle._entity_types)}")
-    print(f"  Hand-curated schema: {len(oracle._schema)} relations")
-    print(f"  Auto-mined schema:   {len(oracle._mined_schema)} relations")
+    print(f"  Independent schema: {len(oracle._schema)} relations")
 
     # ── Step 4: DFS Path Enumeration ──
     heading("STEP 4: DFS Path Enumeration (all paths)")
@@ -255,22 +387,11 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
     if len(prep.all_paths) > 5:
         print(f"    {DIM}... and {len(prep.all_paths) - 5} more{RESET}")
 
-    # ── Step 5: TypeOracle Filtering (v1) ──
-    if cond_name in ("DCA_v1_Static", "GCR_Baseline"):
-        heading("STEP 5: TypeOracle Filtering (v1 static)")
-        filtered = []
-        for p in prep.all_paths:
-            admit = True
-            for _, rel, tail in p:
-                if not oracle.range_gate(rel, tail):
-                    admit = False
-                    break
-            if admit and p:
-                terminal = p[-1][2]
-                if not oracle.type_gate(terminal, answer_types, len(p), len(p)):
-                    admit = False
-            if admit:
-                filtered.append(p)
+    # ── Step 5: TypeOracle Filtering (v1 static) ──
+    if cond_name in ("DCA_v1_Static", "GCR_Baseline", *GATE_ABLATION_CONDITIONS):
+        trace_mode = GATE_ABLATION_CONDITIONS.get(cond_name, GateMode.BOTH)
+        heading(f"STEP 5: TypeOracle Filtering (gates: {trace_mode.value})")
+        filtered = prep._filtered_paths(answer_types, trace_mode)
         reduction = (1 - len(filtered) / max(1, len(prep.all_paths))) * 100
         print(f"  Before: {len(prep.all_paths)}  →  After: {BOLD}{len(filtered)}{RESET}  ({reduction:.1f}% reduction)")
 
@@ -289,8 +410,9 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
     n_paths = len(prep.all_paths)
     if cond_name not in LAZY_CONDITIONS:
         print(f"  Baseline trie: {n_paths} paths (all DFS paths)")
-    if cond_name == "DCA_v1_Static":
-        print(f"  Filtered trie: built from TypeOracle-filtered paths")
+    if cond_name in GATE_ABLATION_CONDITIONS:
+        mode = GATE_ABLATION_CONDITIONS[cond_name]
+        print(f"  Filtered trie: built from paths passing gates={mode.value}")
     elif cond_name == "DCA_v2_Dynamic":
         print(f"  V2 tries: per-hop, 1-hop paths from head pool")
     elif cond_name in LAZY_CONDITIONS:
@@ -321,7 +443,7 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
 
 
 def _build_result_dict(qid, question, prediction_str, ground_truth, cond_name, *, extra=None):
-    """Build a uniform result record (prediction always a string, never ``[]``)."""
+    """Preserve a single completion or an ordered list of beam completions."""
     result = {
         "id": qid,
         "question": question,
@@ -414,6 +536,130 @@ def _run_v1(model, input_builder, data, qid, cond_name, prep, **_kwargs):
         extra={
             "n_paths_all": len(prep.all_paths),
             "n_paths_filtered": len(filtered_paths),
+            "gate_audit": prep.oracle.audit_paths(
+                prep.all_paths,
+                gold_entities=set(data.get("a_entity") or data.get("answer", [])),
+                answer_types=answer_types,
+            ),
+        },
+    )
+    return result, True
+
+
+def _run_static_gated(model, input_builder, data, qid, cond_name, prep, **_kwargs):
+    """Run a static trie restricted by a chosen subset of the gates.
+
+    Used by the constraint-component ablation (``DCA_RangeOnly``,
+    ``DCA_TypeOnly``).  Identical to :func:`_run_v1` except that the applied
+    gates come from ``gate_mode`` rather than being fixed to ``BOTH``.
+    """
+    gate_mode = coerce_gate_mode(_kwargs.get("gate_mode", GateMode.BOTH))
+
+    answer_types = prep.oracle.infer_answer_types(data["question"])
+    if not answer_types:
+        answer_types = prep.oracle.infer_answer_types_from_paths(prep.all_paths)
+
+    token_ids, filtered_paths = prep.get_filtered_token_ids(
+        model.tokenizer, answer_types, gate_mode
+    )
+    if not token_ids:
+        logger.debug("Sample %s: no trie for %s (%s gates emptied it)",
+                     qid, cond_name, gate_mode.value)
+        return None, False
+
+    trie = build_trie_from_token_ids(model.tokenizer, token_ids)
+    if trie is None:
+        logger.debug("Sample %s: trie build failed for %s", qid, cond_name)
+        return None, False
+
+    filtered_strs = [graph_utils.path_to_string(p) for p in filtered_paths]
+    check_all_invariants(
+        tokenizer=model.tokenizer,
+        trie=trie,
+        path_strings=filtered_strs,
+        all_paths=prep.all_paths,
+        filtered_paths=filtered_paths,
+        nx_graph=prep.nx_graph,
+        oracle=prep.oracle,
+        answer_types=answer_types,
+        max_hop=len(prep.all_paths[0]) if prep.all_paths else 2,
+        cond_name=cond_name,
+    )
+
+    prediction, _ = run_constrained_decoding(model, input_builder, data, trie)
+    result = _build_result_dict(
+        qid, data["question"],
+        prediction if prediction else "",
+        data["answer"], cond_name,
+        extra={
+            "n_paths_all": len(prep.all_paths),
+            "n_paths_filtered": len(filtered_paths),
+            "gate_mode": gate_mode.value,
+            "gate_audit": prep.oracle.audit_paths(
+                prep.all_paths,
+                gold_entities=set(data.get("a_entity") or data.get("answer", [])),
+                answer_types=answer_types,
+            ),
+        },
+    )
+    return result, True
+
+
+def _run_gold_relevant(model, input_builder, data, qid, cond_name, prep, **_kwargs):
+    """E1: decode over a trie restricted to gold-relevant paths (oracle upper bound).
+
+    Tests ``filtering irrelevant paths helps accuracy'' at decode time: every
+    surviving path terminates in a gold answer entity, so any completed path
+    the model emits is a correct answer.  Hits@1 here is the ceiling that a
+    perfect relevance filter achieves, gated only by reachability.
+    """
+    token_ids, filtered_paths = prep.get_gold_relevant_token_ids(model.tokenizer)
+    if not token_ids:
+        logger.debug("Sample %s: no trie for E1 (gold answer unreachable in %d hops)",
+                     qid, len(prep.all_paths[0]) if prep.all_paths else 2)
+        return None, False
+
+    trie = build_trie_from_token_ids(model.tokenizer, token_ids)
+    if trie is None:
+        return None, False
+
+    prediction, _ = run_constrained_decoding(model, input_builder, data, trie)
+    result = _build_result_dict(
+        qid, data["question"],
+        prediction if prediction else "",
+        data["answer"], cond_name,
+        extra={
+            "n_paths_all": len(prep.all_paths),
+            "n_paths_filtered": len(filtered_paths),
+        },
+    )
+    return result, True
+
+
+def _run_gold_types(model, input_builder, data, qid, cond_name, prep, **_kwargs):
+    """E2: decode over a trie gated by *gold-derived* answer types.
+
+    Types come from the gold answer entities (a correct ontology oracle), not
+    from the question regex.  Tests whether the *type lever* helps when the
+    types are right.  FNR ~ 0 by construction.
+    """
+    token_ids, filtered_paths = prep.get_gold_type_token_ids(model.tokenizer)
+    if not token_ids:
+        logger.debug("Sample %s: no trie for E2 (gold-derived type gate emptied it)", qid)
+        return None, False
+
+    trie = build_trie_from_token_ids(model.tokenizer, token_ids)
+    if trie is None:
+        return None, False
+
+    prediction, _ = run_constrained_decoding(model, input_builder, data, trie)
+    result = _build_result_dict(
+        qid, data["question"],
+        prediction if prediction else "",
+        data["answer"], cond_name,
+        extra={
+            "n_paths_all": len(prep.all_paths),
+            "n_paths_filtered": len(filtered_paths),
         },
     )
     return result, True
@@ -424,7 +670,7 @@ def _run_v2(model, input_builder, data, qid, cond_name, prep, index_len, max_new
     gates_enabled = _kwargs.get("gates_enabled", True)
     collect_metrics = _kwargs.get("collect_metrics", False)
 
-    prediction = dca_v2_generate(
+    prediction = dca_legacy_stepwise_generate(
         data=data,
         nx_graph=prep.nx_graph,
         llm_model=model,
@@ -484,8 +730,8 @@ def _run_v3(model, input_builder, data, qid, cond_name, prep, index_len, **_kwar
     return result, True
 
 
-def _run_v4(model, input_builder, data, qid, cond_name, prep, index_len, **_kwargs):
-    """Run v4 well-formed chain decoding (DoG merge)."""
+def _run_global_chain(model, input_builder, data, qid, cond_name, prep, index_len, **_kwargs):
+    """Run the single-pass, well-formed global chain decoder."""
     gates_enabled = _kwargs.get("gates_enabled", True)
 
     answer_types = prep.oracle.infer_answer_types(data["question"])
@@ -533,6 +779,7 @@ def run_condition(
     trace=False,
     collect_metrics=False,
     gates_enabled=True,
+    relation_schema=None,
 ):
     """Run a single condition and return a metrics dict."""
     pred_path = ds_dir / f"predictions_{cond_name}.jsonl"
@@ -562,13 +809,17 @@ def run_condition(
     runners = {
         "GCR_Baseline": _run_baseline,
         "DCA_v1_Static": _run_v1,
+        "DCA_RangeOnly": _run_static_gated,
+        "DCA_TypeOnly": _run_static_gated,
         "DCA_v2_Dynamic": _run_v2,
         "DCA_v2_NoGates": _run_v2,
         "DCA_v3_Lazy": _run_v3,
         "DCA_v3_NoGates": _run_v3,
-        "DCA_v4_Chain": _run_v4,
-        "DCA_v4_ChainNoGates": _run_v4,
+        "DCA_GlobalState_Conservative": _run_v3,
+        "E1_GoldRelevant": _run_gold_relevant,
+        "E2_GoldTypes": _run_gold_types,
     }
+    runners.update({condition: _run_global_chain for condition in GLOBAL_CHAIN_CONDITIONS})
     run_fn = runners.get(cond_name)
     if run_fn is None:
         logger.error("Unknown condition: %s", cond_name)
@@ -582,15 +833,28 @@ def run_condition(
                 continue
 
             t_sample = time.time()
-            prep = PrepCache.build(d, index_len, enumerate_paths=cond_name not in LAZY_CONDITIONS)
+            prep = PrepCache.build(
+                d,
+                index_len,
+                enumerate_paths=cond_name not in LAZY_CONDITIONS,
+                hard_type_gate=cond_name not in CONSERVATIVE_CONDITIONS,
+                relation_schema=relation_schema,
+            )
 
             # Per-question graph stats
             from ablation_metrics import compute_graph_stats
             graph_stats = compute_graph_stats(prep.nx_graph, prep.all_paths)
 
             extra_kwargs = {}
-            if cond_name in ("DCA_v2_NoGates", "DCA_v3_NoGates", "DCA_v4_ChainNoGates"):
+            if cond_name in (
+                "DCA_v2_NoGates",
+                "DCA_v3_NoGates",
+                "DCA_v4_ChainNoGates",
+                "DCA_v2_GlobalNoGates",
+            ):
                 extra_kwargs["gates_enabled"] = False
+            if cond_name in GATE_ABLATION_CONDITIONS:
+                extra_kwargs["gate_mode"] = GATE_ABLATION_CONDITIONS[cond_name]
             if collect_metrics:
                 extra_kwargs["collect_metrics"] = True
 
@@ -653,24 +917,54 @@ def run_condition(
     if cond_name in LAZY_CONDITIONS and n > 0:
         cands = [p.get("lazy_stats", {}).get("candidates_materialised", 0) for p in preds]
         fronts = [p.get("lazy_stats", {}).get("frontier_builds", 0) for p in preds]
+        gate_fields = (
+            "range_evaluated",
+            "range_blocked",
+            "type_evaluated",
+            "type_blocked",
+            "type_soft_mismatches",
+        )
         path_info = {
             "avg_candidates_materialised": round(sum(cands) / n, 1),
             "avg_frontier_builds": round(sum(fronts) / n, 1),
+            "gate_diagnostics": {
+                field: sum(
+                    p.get("lazy_stats", {}).get("gate_diagnostics", {}).get(field, 0)
+                    for p in preds
+                )
+                for field in gate_fields
+            },
         }
-    elif cond_name == "DCA_v1_Static" and n > 0:
+    elif cond_name in ("DCA_v1_Static", "DCA_RangeOnly", "DCA_TypeOnly") and n > 0:
         total_all = sum(p.get("n_paths_all", 0) for p in preds)
         total_filt = sum(p.get("n_paths_filtered", 0) for p in preds)
         path_info = {
             "total_paths_all": total_all,
             "total_paths_filtered": total_filt,
             "reduction_pct": round((1 - total_filt / max(1, total_all)) * 100, 1),
+            "gate_audit": aggregate_gate_audits(
+                [p.get("gate_audit", {}) for p in preds]
+            ),
+        }
+    elif cond_name in ("E1_GoldRelevant", "E2_GoldTypes") and n > 0:
+        total_all = sum(p.get("n_paths_all", 0) for p in preds)
+        total_filt = sum(p.get("n_paths_filtered", 0) for p in preds)
+        path_info = {
+            "total_paths_all": total_all,
+            "total_paths_filtered": total_filt,
+            "reduction_pct": round((1 - total_filt / max(1, total_all)) * 100, 1),
+            "n_empty_tries": sum(1 for p in preds if p.get("prediction") == ""),
         }
 
     metrics = {
         "condition": cond_name,
         "n": n,
+        # Deprecated aliases retain their historical raw-completion semantics.
         "hits": hits,
         "hit_at_1": round(hits / max(1, n) * 100, 1),
+        "legacy_raw_hits": hits,
+        "legacy_raw_hit_pct": round(hits / max(1, n) * 100, 1),
+        **compute_answer_metrics(preds),
         "time_s": round(elapsed, 1),
         "n_dead_ends": n_dead_ends,
         "n_skipped": n_skipped,
@@ -678,7 +972,9 @@ def run_condition(
     }
 
     logger.info(
-        "%s: %d questions, Hits@1=%d/%d (%.1f%%), %.0fs, dead_ends=%d, skipped=%d",
-        cond_name, n, hits, n, metrics["hit_at_1"], elapsed, n_dead_ends, n_skipped,
+        "%s: %d questions, rank1=%.1f%%, beam=%.1f%%, legacy_raw=%.1f%%, "
+        "%.0fs, dead_ends=%d, skipped=%d",
+        cond_name, n, metrics["rank1_answer_hit_pct"], metrics["beam_answer_hit_pct"],
+        metrics["legacy_raw_hit_pct"], elapsed, n_dead_ends, n_skipped,
     )
     return metrics

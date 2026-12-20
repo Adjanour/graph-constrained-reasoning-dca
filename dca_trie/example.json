@@ -1,0 +1,17 @@
+{
+  "question": "Who directed Example Film?",
+  "topic_entity": "Example Film",
+  "graph": [
+    ["Example Film", "example.director", "Alex"],
+    ["Example Film", "example.actor", "Sam"],
+    ["Example Film", "example.location", "Example City"],
+    ["Alex", "common.topic.notable_types", "Person"],
+    ["Sam", "common.topic.notable_types", "Person"],
+    ["Example City", "common.topic.notable_types", "Location"]
+  ],
+  "relation_schema": {
+    "example.director": ["Person"],
+    "example.actor": ["Person"],
+    "example.location": ["Location"]
+  }
+}

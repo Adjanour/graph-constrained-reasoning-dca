@@ -1,68 +1,48 @@
-# DCA-Trie: Ontology-Guided Constraint Oracles for KG Reasoning
+# DCA-Trie
 
-Extends [Graph-constrained Reasoning (GCR)](https://github.com/rmanluo/graph-constrained-reasoning) with tighter constraint oracles that exploit KG ontological metadata — entity types and relation ranges — to prune structurally valid but semantically irrelevant paths before LLM decoding.
+DCA-Trie provides graph constraints and symbolic type checks for language-model
+reasoning over knowledge graphs. It extends
+[Graph-constrained Reasoning (GCR)](https://arxiv.org/abs/2410.13080).
 
-## Problem
+A knowledge graph stores facts as triples such as
+`["Example Film", "example.director", "Alex"]`.
+The code can check candidate graph edges and restrict which tokens a language
+model may generate. Type checks can remove incompatible candidates, but do
+not determine whether a candidate answers the question.
 
-GCR builds a prefix tree of all structurally valid KG paths and masks invalid tokens during decoding. For a 3-hop question on Freebase, this yields up to **24,000 valid paths** — all structurally sound, only one correct. The LLM must choose among thousands of valid-but-irrelevant options using parametric knowledge, the same mechanism that produces hallucinations. Structural validity alone is insufficient.
+## Run the example
 
-## Solution
-
-The KG already stores entity types and relation ranges as RDF triples alongside domain facts. The Symbolic TypeOracle replaces embedding-based scoring with two deterministic gates:
-
-- **Answer Type Gate** — at the terminal hop, admits only entities whose type matches what the question asks for (e.g., "who?" admits `Person`-typed entities)
-- **Property Range Gate** — at every hop, blocks paths where the relation's declared range is incompatible with the tail entity's type
-
-No embeddings, no thresholds, no learned parameters. Pure set-lookup over the KG's own ontology. Deterministic, interpretable, and GPU-free.
-
-## Approaches
-
-| Directory | Approach | Key Idea |
-|-----------|----------|----------|
-| `approach1_cosine/` | Cosine similarity | `cos(E(path), E(question)) >= τ` — monolithic score |
-| `approach2_decomposed/` | Decomposed product | `ρ_r · ρ_e · ρ_traj` — three components, one encoder |
-| `approach3_symbolic/` | Symbolic TypeOracle | type gate + range gate — no encoder, no threshold |
-
-## Project Structure
-
-```
-graph-constrained-reasoning/
-├── approach3_symbolic/          # Canonical implementation
-│   ├── type_oracle.py           # Symbolic oracle (stdlib only)
-│   └── algo_demo.py             # Self-contained algorithm demo
-├── notebooks/                   # Evaluation pipelines
-├── src/                         # Original GCR source (unaltered)
-├── workflow/                    # Original GCR entry points
-├── scripts/                     # Original GCR shell scripts
-├── proof/                       # Lean 4 formal proofs
-└── resources/                   # Figures and assets
-```
-
-## Setup
-
-Requires Python 3.12+, CUDA 12.1, and [Poetry](https://python-poetry.org/).
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 
 ```bash
-conda create -n gcr python=3.12 && conda activate gcr
-poetry install
-pip install flash-attn --no-build-isolation
+git clone https://github.com/Adjanour/graph-constrained-reasoning-dca.git
+cd graph-constrained-reasoning-dca
+uv run --no-project --python 3.11 python -m dca_trie
 ```
 
-## Quick Start
+If you received a ZIP, extract it, open a terminal in the extracted `dca-trie`
+folder, and run only the last command. With Python 3.11+ already installed,
+`python -m dca_trie` also works.
 
-1. Build graph index: `bash scripts/build_graph_index.sh`
-2. Run symbolic oracle demo: `python approach3_symbolic/algo_demo.py`
-3. Run full evaluation notebooks in `notebooks/`
+The example uses Python's standard library. It needs no model, dataset, API
+key, GPU, or cloud account. uv may download Python if needed.
+The three admission decisions should be `true`, `true`, `false`.
 
-## Citation
+## Where to go next
 
-```bibtex
-@inproceedings{luo2025graph,
-  title={Graph-constrained Reasoning: Faithful Reasoning on Knowledge Graphs with Large Language Models},
-  author={Luo, Linhao and Zhao, Ziyi and Haffari, Gholamreza and Li, Yuan-Fang and Gong, Chen and Pan, Shirui},
-  booktitle={Proceedings of the 42nd International Conference on Machine Learning (ICML)},
-  year={2025}
-}
-```
+| Task | Guide |
+| --- | --- |
+| Run the example and supply your own graph | [Getting started](docs/GETTING_STARTED.md) |
+| Understand graphs, tries, and type checks | [Concepts](docs/CONCEPTS.md) |
+| Find the right function to extend | [Code guide](docs/CODE_GUIDE.md) |
+| Install development dependencies and run tests | [Testing](docs/TESTING.md) |
+| Understand current behavior and limitations | [Limitations](docs/LIMITATIONS.md) |
+| Run model experiments | [Experiment guide](experiments/type_oracle_full/README.md) |
+| Read background material | [External resources](docs/RESOURCES.md) |
 
-Original GCR README preserved in [`src/ORIGINAL_README.md`](src/ORIGINAL_README.md).
+Use `from dca_trie import TypeOracle` for the symbolic checks.
+The CPU example evaluates one-hop candidates; it does not run an LLM or
+construct a decoding trie. Those components have a separate setup.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [LICENSE](LICENSE), and
+[ATTRIBUTIONS.md](ATTRIBUTIONS.md) before reusing or extending the code.

@@ -126,6 +126,13 @@ class WellFormedChainConstraint:
 
         self.n_frontier_builds = 0
         self.n_candidates_materialised = 0
+        self._gate_diagnostics = {
+            "range_evaluated": 0,
+            "range_blocked": 0,
+            "type_evaluated": 0,
+            "type_blocked": 0,
+            "type_soft_mismatches": 0,
+        }
 
     def get(self, prefix_sequence: List[int]) -> List[int]:
         prefix = tuple(prefix_sequence)
@@ -333,6 +340,13 @@ class LazyGraphConstraint:
         # Instrumentation: how much of the graph we avoided touching.
         self.n_frontier_builds = 0
         self.n_candidates_materialised = 0
+        self._gate_diagnostics = {
+            "range_evaluated": 0,
+            "range_blocked": 0,
+            "type_evaluated": 0,
+            "type_blocked": 0,
+            "type_soft_mismatches": 0,
+        }
 
     # ------------------------------------------------------------------
     # MarisaTrie-compatible entry point
@@ -473,8 +487,13 @@ class LazyGraphConstraint:
             if self.block_cycles and nbr in visited:
                 continue
             rel = self.graph[head][nbr]["relation"]
-            if self.gates_enabled and not self.oracle.range_gate(rel, nbr):
-                continue
+            if self.gates_enabled:
+                decision = self.oracle.range_decision(rel, nbr)
+                if decision.active:
+                    self._gate_diagnostics["range_evaluated"] += 1
+                if not decision.admit:
+                    self._gate_diagnostics["range_blocked"] += 1
+                    continue
             yield rel, nbr
 
     def _may_close(self, anchor: Anchor) -> bool:
@@ -486,9 +505,16 @@ class LazyGraphConstraint:
         """
         if not self.gates_enabled:
             return True
-        return self.oracle.type_gate(
+        decision = self.oracle.type_decision(
             anchor.entity, self.answer_types, anchor.hop, anchor.hop
         )
+        if decision.active:
+            self._gate_diagnostics["type_evaluated"] += 1
+        if not decision.admit:
+            self._gate_diagnostics["type_blocked"] += 1
+        if decision.reason == "incompatible_types_soft":
+            self._gate_diagnostics["type_soft_mismatches"] += 1
+        return decision.admit
 
     # ------------------------------------------------------------------
     # Reporting
@@ -500,4 +526,5 @@ class LazyGraphConstraint:
             "frontier_builds": self.n_frontier_builds,
             "candidates_materialised": self.n_candidates_materialised,
             "anchors_visited": len(self._anchor_of),
+            "gate_diagnostics": dict(self._gate_diagnostics),
         }

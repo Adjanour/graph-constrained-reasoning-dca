@@ -1,0 +1,79 @@
+{
+  "kind": "bounded_work_count_probe_not_speed_benchmark",
+  "config": {
+    "samples": 4,
+    "hops": 3,
+    "path_cap": 2000,
+    "dataset": "rmanluo/RoG-webqsp",
+    "split": "train",
+    "tokenizer": "rmanluo/GCR-Meta-Llama-3.1-8B-Instruct"
+  },
+  "dataset_fingerprint": "a2a947a44562e7d1",
+  "versions": {
+    "datasets": "2.19.1",
+    "transformers": "4.57.6"
+  },
+  "tokenizer_backend_sha256": "847976df76e46fe7bcfccce04193a7475908004e0a1c8ce2cd1417492961e924",
+  "graph_adapter_sha256": "47c2e1804b5563c725cdf0694f17a9f2b83a8950ecfbf645918860a1290ae13c",
+  "limitations": [
+    "Capped DFS prefixes, not actual beam histories; input order affects cap membership.",
+    "Current DiGraph adapter overwrites parallel relations with the same endpoints.",
+    "Counts omit initial frontiers, tokenizer state, cache overhead, and model inference.",
+    "Boundary checks sample at most 40 prefixes and 5 outgoing edges per prefix.",
+    "Zero sampled boundary mismatches does not prove tokenization is compositional."
+  ],
+  "rows": [
+    {
+      "id": "WebQTrn-0",
+      "input_sha256": "49fbcc8ad70da58f34f665094643e37a330ea1b4350b069fb497a63948547242",
+      "paths": 2000,
+      "cap_reached": true,
+      "prefix_histories": 2000,
+      "extendable_histories": 116,
+      "extendable_graph_states": 112,
+      "outgoing_visits_per_history": 2016,
+      "outgoing_visits_per_graph_state": 848,
+      "token_boundary_checks": 99,
+      "token_boundary_mismatches": 0
+    },
+    {
+      "id": "WebQTrn-1",
+      "input_sha256": "47f519fa0a4705226ffa3e922e96e7ff693007b1ed18610be34ebf509432bf31",
+      "paths": 2000,
+      "cap_reached": true,
+      "prefix_histories": 2000,
+      "extendable_histories": 36,
+      "extendable_graph_states": 29,
+      "outgoing_visits_per_history": 2234,
+      "outgoing_visits_per_graph_state": 435,
+      "token_boundary_checks": 122,
+      "token_boundary_mismatches": 0
+    },
+    {
+      "id": "WebQTrn-3",
+      "input_sha256": "61fd28ef47ee704c78b9fe623ad2f2cba42783c72dbee46c5df82c86f149b745",
+      "paths": 2000,
+      "cap_reached": true,
+      "prefix_histories": 2000,
+      "extendable_histories": 398,
+      "extendable_graph_states": 396,
+      "outgoing_visits_per_history": 3203,
+      "outgoing_visits_per_graph_state": 3167,
+      "token_boundary_checks": 68,
+      "token_boundary_mismatches": 0
+    },
+    {
+      "id": "WebQTrn-4",
+      "input_sha256": "c60b872e92aaa8a89b943860033124c2959c19b2a24d696b96cbaa5096fcfe8a",
+      "paths": 2000,
+      "cap_reached": true,
+      "prefix_histories": 2000,
+      "extendable_histories": 5,
+      "extendable_graph_states": 4,
+      "outgoing_visits_per_history": 2450,
+      "outgoing_visits_per_graph_state": 1231,
+      "token_boundary_checks": 20,
+      "token_boundary_mismatches": 0
+    }
+  ]
+}
