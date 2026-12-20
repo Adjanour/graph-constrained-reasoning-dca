@@ -294,7 +294,7 @@ if __name__ == "__main__":
     argparser.add_argument(
         "--rule_path",
         type=str,
-        default="/home/lluo/projects/LLMRuleQA/results/gen_rule_path/webqsp/Llama-2-7b-chat-hf_align-spectoken-joint-explainqa/test/predictions_3_False.jsonl",
+        default="results/gen_rule_path/webqsp/Llama-2-7b-chat-hf_align-spectoken-joint-explainqa/test/predictions_3_False.jsonl",
     )
     argparser.add_argument("--add_rule", type=lambda x: (str(x).lower() == "true"), default=False)
     argparser.add_argument(

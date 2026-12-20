@@ -53,6 +53,7 @@ presentation/index_assets/
 presentation/media/
 slides/
 media/
+archive/generated_media/
 
 # Demo cache
 demo/__pycache__/
@@ -65,5 +66,24 @@ vast_results/
 results_from_vast/
 run_full-*/
 
+# Rebuildable training-split schema artifacts
+resources/schemas/*.json
+
 # Large files
 *.jsonl
+
+# Local agent/cloud state and private handoff material
+.aws/
+.codex/
+.claude/
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+collaborator-bundles/
+local-notes/
+
+# Private planning and locally exported source bundles
+docs/research-planning/
+dca-trie-source*.zip

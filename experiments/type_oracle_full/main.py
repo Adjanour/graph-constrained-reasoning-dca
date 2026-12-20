@@ -36,11 +36,11 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import torch  # noqa: E402
 from datasets import load_dataset  # noqa: E402
-from experiment import run_condition  # noqa: E402
+from experiment import PrepCache, run_condition  # noqa: E402
 
 from src.llms import GraphConstrainedDecodingModel  # noqa: E402
 from src.qa_prompt_builder import PathGenerationWithAnswerPromptBuilder  # noqa: E402
-from utils import logger  # noqa: E402
+from utils import PATH_START, logger  # noqa: E402
 
 # Resource thresholds
 
@@ -52,15 +52,24 @@ MIN_OUTPUT_DISK_GB = 2.0
 CONDITIONS_BY_METHOD = {
     "baseline": ["GCR_Baseline"],
     "v1": ["DCA_v1_Static"],
-    "v2": ["DCA_v2_Dynamic"],
-    "v2-nogates": ["DCA_v2_NoGates"],
+    "v2": ["DCA_v2_Global"],
+    "v2-nogates": ["DCA_v2_GlobalNoGates"],
+    "v2-legacy": ["DCA_v2_Dynamic"],
+    "v2-legacy-nogates": ["DCA_v2_NoGates"],
+    "v2-global": [
+        "GCR_Baseline",
+        "DCA_v2_GlobalNoGates",
+        "DCA_v2_Global",
+    ],
     "v3": ["DCA_v3_Lazy"],
     "v3-nogates": ["DCA_v3_NoGates"],
     "v4": ["DCA_v4_Chain"],
     "v4-nogates": ["DCA_v4_ChainNoGates"],
     "v4-only": ["DCA_v4_Chain", "DCA_v4_ChainNoGates"],
-    "all": ["GCR_Baseline", "DCA_v1_Static", "DCA_v2_Dynamic"],
-    "ablation": ["GCR_Baseline", "DCA_v1_Static", "DCA_v2_Dynamic", "DCA_v2_NoGates"],
+    "all": ["GCR_Baseline", "DCA_v1_Static", "DCA_v2_Global"],
+    "ablation": [
+        "GCR_Baseline", "DCA_v1_Static", "DCA_v2_Global", "DCA_v2_GlobalNoGates",
+    ],
     "lazy": ["GCR_Baseline", "DCA_v1_Static", "DCA_v3_Lazy"],
     "lazy-ablation": [
         "GCR_Baseline", "DCA_v1_Static", "DCA_v3_Lazy", "DCA_v3_NoGates",
@@ -78,6 +87,17 @@ CONDITIONS_BY_METHOD = {
     #   E2_GoldTypes    — keep only paths whose terminal passes gold-derived types
     "premise": ["GCR_Baseline", "E1_GoldRelevant", "E2_GoldTypes"],
     "premise-v1": ["GCR_Baseline", "DCA_v1_Static", "E1_GoldRelevant", "E2_GoldTypes"],
+    # Constraint-component ablation (journal): which subset of the gates earns
+    # the gain?  Anchored by GCR_Baseline (no gates) and E1/E2 oracles.
+    "gate-ablation": [
+        "GCR_Baseline", "DCA_RangeOnly", "DCA_TypeOnly", "DCA_v1_Static",
+        "E2_GoldTypes", "E1_GoldRelevant",
+    ],
+    # Journal WebQSP headline: full constraint-utility table.
+    "journal-webqsp": [
+        "GCR_Baseline", "DCA_RangeOnly", "DCA_TypeOnly", "DCA_v1_Static",
+        "E2_GoldTypes", "E1_GoldRelevant", "DCA_v3_Lazy", "DCA_v3_NoGates",
+    ],
 }
 
 
@@ -264,6 +284,14 @@ def _model_is_cached(model_path: str) -> bool:
     return (_hf_cache_dir() / slug).exists()
 
 
+def _model_paths(value: str | list[str] | tuple[str, ...]) -> list[str]:
+    """Normalize argparse's one-or-more model option to non-empty strings."""
+    paths = [value] if isinstance(value, str) else list(value)
+    if not paths or any(not isinstance(path, str) or not path for path in paths):
+        raise ValueError("--model-path requires at least one non-empty model path")
+    return paths
+
+
 def _free_gb(path: Path) -> float:
     """Free space (GB) on the filesystem holding *path* (or its nearest parent)."""
     p = Path(path)
@@ -323,7 +351,9 @@ def _preflight(args, output_base, gpu_name, vram_gb, capability):
     fails in seconds rather than after 10 minutes of paid GPU time.
     """
     hf_cache = _hf_cache_dir()
-    cached = _model_is_cached(args.model_path)
+    model_paths = _model_paths(args.model_path)
+    cached_by_model = {model_path: _model_is_cached(model_path) for model_path in model_paths}
+    cached = all(cached_by_model.values())
     cache_free = _free_gb(hf_cache)
     out_free = _free_gb(output_base)
     min_vram = _min_vram_gb(args.dtype, args.quant)
@@ -344,16 +374,16 @@ def _preflight(args, output_base, gpu_name, vram_gb, capability):
         )
     else:
         logger.info("  gpu               none (CPU only)")
-    logger.info(
-        "  hf cache          %s (%.1f GB free, model cached: %s)", hf_cache, cache_free, cached
-    )
+    logger.info("  hf cache          %s (%.1f GB free)", hf_cache, cache_free)
+    for model_path, is_cached in cached_by_model.items():
+        logger.info("  model cached      %s: %s", model_path, is_cached)
     logger.info("  output disk free  %.1f GB", out_free)
     logger.info("  HF_TOKEN set      %s", bool(os.environ.get("HF_TOKEN")))
 
     problems = []
     if not gpu_name:
-        if args.allow_cpu:
-            logger.warning("Running on CPU — expect this to be ~100x slower.")
+        if args.allow_cpu or args.dry_run:
+            logger.warning("CPU mode: validating constraints without model decoding.")
         else:
             problems.append(
                 "No CUDA device visible. On a rented GPU this usually means a driver/container "
@@ -467,7 +497,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt-mode", default="zero-shot")
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument(
-        "--beam-size", type=int, default=5, help="Beam size for v2 iterative decoding (default: 5)"
+        "--beam-size", type=int, default=5, help="Beam size for constrained decoding (default: 5)"
     )
     parser.add_argument(
         "--max-samples", type=int, default=50, help="Questions per dataset (0 = all)"
@@ -526,6 +556,11 @@ def _build_parser() -> argparse.ArgumentParser:
     hw.add_argument("--dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
     hw.add_argument("--quant", default="none", choices=["none", "8bit", "4bit"])
     hw.add_argument("--allow-cpu", action="store_true", help="Proceed even if no GPU is visible")
+    hw.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate data, schema, tokenizer, and constraint frontiers without model weights",
+    )
     hw.add_argument("--no-preflight", action="store_true", help="Skip environment preflight checks")
     hw.add_argument(
         "--cost-per-hour",
@@ -656,6 +691,78 @@ def _load_relation_schema(path: Path | None):
     }
 
 
+def _run_dry_run(args, output_base: Path) -> None:
+    """Exercise local constraint construction without loading model weights."""
+    from transformers import AutoTokenizer
+    from lazy_constraint import WellFormedChainConstraint
+
+    model_path = _model_paths(args.model_path)[0]
+    if len(_model_paths(args.model_path)) > 1:
+        logger.warning("Dry run uses the first tokenizer only: %s", model_path)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path,
+        token=os.environ.get("HF_TOKEN"),
+        trust_remote_code=True,
+    )
+    relation_schema = _load_relation_schema(args.relation_schema)
+    conditions = CONDITIONS_BY_METHOD[args.method]
+    chain_conditions = {
+        "DCA_v2_Global",
+        "DCA_v2_GlobalNoGates",
+        "DCA_v4_Chain",
+        "DCA_v4_ChainNoGates",
+    }
+    summary = {"mode": "dry-run", "method": args.method, "datasets": {}}
+    start_ids = tokenizer(PATH_START, add_special_tokens=False).input_ids
+
+    for dataset_name in args.datasets:
+        dataset = _load_dataset_with_retry(f"{args.data_path}/{dataset_name}", args.split)
+        if args.max_samples:
+            dataset = dataset.select(range(min(args.max_samples, len(dataset))))
+
+        checked = 0
+        frontiers = candidates = 0
+        for data in dataset:
+            for condition in conditions:
+                if condition not in chain_conditions:
+                    continue
+                prep = PrepCache.build(
+                    data,
+                    args.index_len,
+                    enumerate_paths=False,
+                    hard_type_gate=condition != "DCA_v2_Global",
+                    relation_schema=relation_schema,
+                )
+                answer_types = prep.oracle.infer_answer_types(data["question"])
+                constraint = WellFormedChainConstraint(
+                    tokenizer=tokenizer,
+                    nx_graph=prep.nx_graph,
+                    start_entities=data.get("q_entity", []),
+                    oracle=prep.oracle,
+                    answer_types=answer_types,
+                    max_hops=args.index_len,
+                    gates_enabled=condition not in {
+                        "DCA_v2_GlobalNoGates",
+                        "DCA_v4_ChainNoGates",
+                    },
+                )
+                if constraint.start_entities:
+                    constraint.get(start_ids)
+                stats = constraint.stats()
+                frontiers += stats["frontier_builds"]
+                candidates += stats["candidates_materialised"]
+                checked += 1
+
+        summary["datasets"][dataset_name] = {
+            "constraint_instances": checked,
+            "frontier_builds": frontiers,
+            "candidates_materialised": candidates,
+        }
+
+    _write_json(output_base / "dry_run_summary.json", summary)
+    logger.info("Dry run complete: %s", output_base / "dry_run_summary.json")
+
+
 def _run(args, output_base, gpu_name, vram_gb, capability):
     """Core experiment logic (called inside the lock).
 
@@ -665,13 +772,17 @@ def _run(args, output_base, gpu_name, vram_gb, capability):
     """
     logger.info("DCA-Trie experiment start — output: %s", output_base)
 
+    if args.dry_run:
+        _run_dry_run(args, output_base)
+        return
+
     _set_seeds(args.seed)
     logger.info("Random seed: %d", args.seed)
 
     attn_impl = _resolve_attn_impl(args.attn_impl, capability)
     relation_schema = _load_relation_schema(args.relation_schema)
 
-    model_paths = args.model_path if isinstance(args.model_path, (list, tuple)) else [args.model_path]
+    model_paths = _model_paths(args.model_path)
 
     base_config = {
         "model_paths": model_paths,

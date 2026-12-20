@@ -1,8 +1,14 @@
-# Agent Configuration
+# Contributor and coding-agent instructions
 
-## System
-- Package manager: `uv` (not pip)
-- Python: use `uv run` or `uv pip` instead of `pip`
-- LaTeX: pdflatex available at /usr/bin/pdflatex
-- GPU: None locally; rent on Vast.ai
-- Vast.ai API key: 0e16fda7f593fdefaa52cfd7f93e80f6688f95c518fbbaedc1b4b3682c0cbf6e
+Read README.md, docs/GETTING_STARTED.md, CONTRIBUTING.md, and
+docs/LIMITATIONS.md before changing behavior.
+Use uv and Python 3.11+. Keep the CPU example free of model dependencies.
+
+Preserve unrelated working-tree changes and research results. Keep algorithm
+changes separate from cleanup. Do not launch paid compute or change provider
+settings as part of setup or tests. Never commit credentials, personal paths,
+local account state, notebook outputs, or private planning notes.
+
+Run relevant tests and scripts/check_shareable.py before proposing changes.
+The scanner does not audit Git history or binary attachments. Preserve author
+attribution and upstream licensing. Keep recorded experiment IDs stable.

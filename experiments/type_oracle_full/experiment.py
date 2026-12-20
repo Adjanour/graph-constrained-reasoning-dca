@@ -21,11 +21,12 @@ from approach3_symbolic.type_oracle import TypeOracle
 from src.utils.qa_utils import eval_hit, extract_topk_prediction, normalize
 
 from decoding import (
-    dca_v2_generate,
+    dca_legacy_stepwise_generate,
     run_chain_decoding,
     run_constrained_decoding,
     run_lazy_decoding,
 )
+from gate_policy import GateMode, coerce_gate_mode, path_admitted
 from invariants import check_all_invariants
 from evaluation import compute_answer_metrics
 from trie_utils import (
@@ -44,16 +45,35 @@ from utils import (
     timeout,
 )
 
+GLOBAL_CHAIN_CONDITIONS = (
+    "DCA_v2_Global",
+    "DCA_v2_GlobalNoGates",
+    # Compatibility names for results produced before v2 became the canonical
+    # name of the global well-formed-chain decoder.
+    "DCA_v4_Chain",
+    "DCA_v4_ChainNoGates",
+)
+
 # Conditions that materialise the constraint at the frontier and so never
 # read ``PrepCache.all_paths``.
 LAZY_CONDITIONS = (
     "DCA_v3_Lazy",
     "DCA_v3_NoGates",
-    "DCA_v4_Chain",
-    "DCA_v4_ChainNoGates",
+    *GLOBAL_CHAIN_CONDITIONS,
     "DCA_GlobalState_Conservative",
 )
-CONSERVATIVE_CONDITIONS = ("DCA_GlobalState_Conservative",)
+CONSERVATIVE_CONDITIONS = (
+    "DCA_GlobalState_Conservative",
+    "DCA_v2_Global",
+)
+
+# Constraint-component ablation: which subset of the TypeOracle gates is applied.
+# ``DCA_v1_Static`` (both) and ``GCR_Baseline`` (none) are the shared anchors.
+GATE_ABLATION_CONDITIONS = {
+    "DCA_RangeOnly": GateMode.RANGE,
+    "DCA_TypeOnly": GateMode.TYPE,
+    "DCA_v1_Static": GateMode.BOTH,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -135,14 +155,14 @@ class PrepCache:
         return [ids + [eos] for ids in self.tokenized]
 
     def get_filtered_token_ids(
-        self, tokenizer, answer_types
+        self, tokenizer, answer_types, gate_mode=GateMode.BOTH
     ) -> Tuple[List[List[int]], List[list]]:
-        """Return filtered token IDs and filtered path tuples for v1.
+        """Return filtered token IDs and filtered path tuples.
 
-        Filters all_paths through TypeOracle gates, then tokenizes only
-        the surviving paths.
+        Filters all_paths through the TypeOracle gates selected by *gate_mode*,
+        then tokenizes only the surviving paths.
         """
-        filtered_paths = self._filtered_paths(answer_types)
+        filtered_paths = self._filtered_paths(answer_types, gate_mode)
 
         if not filtered_paths:
             return [], filtered_paths
@@ -155,24 +175,17 @@ class PrepCache:
         eos = tokenizer.eos_token_id
         return [ids + [eos] for ids in tokenized], filtered_paths
 
-    def _filtered_paths(self, answer_types) -> List[list]:
-        """Apply the deployed v1 gates (range gate every hop, type gate terminal)."""
-        filtered_paths = []
-        for p in self.all_paths:
-            admit = True
-            for _, rel, tail in p:
-                if not self.oracle.range_gate(rel, tail):
-                    admit = False
-                    break
-            if admit and p:
-                terminal = p[-1][2]
-                if not self.oracle.type_gate(
-                    terminal, answer_types, len(p), len(p)
-                ):
-                    admit = False
-            if admit:
-                filtered_paths.append(p)
-        return filtered_paths
+    def _filtered_paths(self, answer_types, gate_mode=GateMode.BOTH) -> List[list]:
+        """Apply the gates selected by *gate_mode*.
+
+        Default ``GateMode.BOTH`` reproduces the deployed v1 policy
+        (range gate every hop, type gate terminal).
+        """
+        mode = coerce_gate_mode(gate_mode)
+        return [
+            p for p in self.all_paths
+            if path_admitted(mode, self.oracle, p, answer_types)
+        ]
 
     def get_gold_relevant_token_ids(
         self, tokenizer
@@ -374,22 +387,11 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
     if len(prep.all_paths) > 5:
         print(f"    {DIM}... and {len(prep.all_paths) - 5} more{RESET}")
 
-    # ── Step 5: TypeOracle Filtering (v1) ──
-    if cond_name in ("DCA_v1_Static", "GCR_Baseline"):
-        heading("STEP 5: TypeOracle Filtering (v1 static)")
-        filtered = []
-        for p in prep.all_paths:
-            admit = True
-            for _, rel, tail in p:
-                if not oracle.range_gate(rel, tail):
-                    admit = False
-                    break
-            if admit and p:
-                terminal = p[-1][2]
-                if not oracle.type_gate(terminal, answer_types, len(p), len(p)):
-                    admit = False
-            if admit:
-                filtered.append(p)
+    # ── Step 5: TypeOracle Filtering (v1 static) ──
+    if cond_name in ("DCA_v1_Static", "GCR_Baseline", *GATE_ABLATION_CONDITIONS):
+        trace_mode = GATE_ABLATION_CONDITIONS.get(cond_name, GateMode.BOTH)
+        heading(f"STEP 5: TypeOracle Filtering (gates: {trace_mode.value})")
+        filtered = prep._filtered_paths(answer_types, trace_mode)
         reduction = (1 - len(filtered) / max(1, len(prep.all_paths))) * 100
         print(f"  Before: {len(prep.all_paths)}  →  After: {BOLD}{len(filtered)}{RESET}  ({reduction:.1f}% reduction)")
 
@@ -408,8 +410,9 @@ def trace_sample(data, prep, cond_name, result, answer_types=None):
     n_paths = len(prep.all_paths)
     if cond_name not in LAZY_CONDITIONS:
         print(f"  Baseline trie: {n_paths} paths (all DFS paths)")
-    if cond_name == "DCA_v1_Static":
-        print(f"  Filtered trie: built from TypeOracle-filtered paths")
+    if cond_name in GATE_ABLATION_CONDITIONS:
+        mode = GATE_ABLATION_CONDITIONS[cond_name]
+        print(f"  Filtered trie: built from paths passing gates={mode.value}")
     elif cond_name == "DCA_v2_Dynamic":
         print(f"  V2 tries: per-hop, 1-hop paths from head pool")
     elif cond_name in LAZY_CONDITIONS:
@@ -543,6 +546,65 @@ def _run_v1(model, input_builder, data, qid, cond_name, prep, **_kwargs):
     return result, True
 
 
+def _run_static_gated(model, input_builder, data, qid, cond_name, prep, **_kwargs):
+    """Run a static trie restricted by a chosen subset of the gates.
+
+    Used by the constraint-component ablation (``DCA_RangeOnly``,
+    ``DCA_TypeOnly``).  Identical to :func:`_run_v1` except that the applied
+    gates come from ``gate_mode`` rather than being fixed to ``BOTH``.
+    """
+    gate_mode = coerce_gate_mode(_kwargs.get("gate_mode", GateMode.BOTH))
+
+    answer_types = prep.oracle.infer_answer_types(data["question"])
+    if not answer_types:
+        answer_types = prep.oracle.infer_answer_types_from_paths(prep.all_paths)
+
+    token_ids, filtered_paths = prep.get_filtered_token_ids(
+        model.tokenizer, answer_types, gate_mode
+    )
+    if not token_ids:
+        logger.debug("Sample %s: no trie for %s (%s gates emptied it)",
+                     qid, cond_name, gate_mode.value)
+        return None, False
+
+    trie = build_trie_from_token_ids(model.tokenizer, token_ids)
+    if trie is None:
+        logger.debug("Sample %s: trie build failed for %s", qid, cond_name)
+        return None, False
+
+    filtered_strs = [graph_utils.path_to_string(p) for p in filtered_paths]
+    check_all_invariants(
+        tokenizer=model.tokenizer,
+        trie=trie,
+        path_strings=filtered_strs,
+        all_paths=prep.all_paths,
+        filtered_paths=filtered_paths,
+        nx_graph=prep.nx_graph,
+        oracle=prep.oracle,
+        answer_types=answer_types,
+        max_hop=len(prep.all_paths[0]) if prep.all_paths else 2,
+        cond_name=cond_name,
+    )
+
+    prediction, _ = run_constrained_decoding(model, input_builder, data, trie)
+    result = _build_result_dict(
+        qid, data["question"],
+        prediction if prediction else "",
+        data["answer"], cond_name,
+        extra={
+            "n_paths_all": len(prep.all_paths),
+            "n_paths_filtered": len(filtered_paths),
+            "gate_mode": gate_mode.value,
+            "gate_audit": prep.oracle.audit_paths(
+                prep.all_paths,
+                gold_entities=set(data.get("a_entity") or data.get("answer", [])),
+                answer_types=answer_types,
+            ),
+        },
+    )
+    return result, True
+
+
 def _run_gold_relevant(model, input_builder, data, qid, cond_name, prep, **_kwargs):
     """E1: decode over a trie restricted to gold-relevant paths (oracle upper bound).
 
@@ -608,7 +670,7 @@ def _run_v2(model, input_builder, data, qid, cond_name, prep, index_len, max_new
     gates_enabled = _kwargs.get("gates_enabled", True)
     collect_metrics = _kwargs.get("collect_metrics", False)
 
-    prediction = dca_v2_generate(
+    prediction = dca_legacy_stepwise_generate(
         data=data,
         nx_graph=prep.nx_graph,
         llm_model=model,
@@ -668,8 +730,8 @@ def _run_v3(model, input_builder, data, qid, cond_name, prep, index_len, **_kwar
     return result, True
 
 
-def _run_v4(model, input_builder, data, qid, cond_name, prep, index_len, **_kwargs):
-    """Run v4 well-formed chain decoding (DoG merge)."""
+def _run_global_chain(model, input_builder, data, qid, cond_name, prep, index_len, **_kwargs):
+    """Run the single-pass, well-formed global chain decoder."""
     gates_enabled = _kwargs.get("gates_enabled", True)
 
     answer_types = prep.oracle.infer_answer_types(data["question"])
@@ -747,16 +809,17 @@ def run_condition(
     runners = {
         "GCR_Baseline": _run_baseline,
         "DCA_v1_Static": _run_v1,
+        "DCA_RangeOnly": _run_static_gated,
+        "DCA_TypeOnly": _run_static_gated,
         "DCA_v2_Dynamic": _run_v2,
         "DCA_v2_NoGates": _run_v2,
         "DCA_v3_Lazy": _run_v3,
         "DCA_v3_NoGates": _run_v3,
-        "DCA_v4_Chain": _run_v4,
-        "DCA_v4_ChainNoGates": _run_v4,
         "DCA_GlobalState_Conservative": _run_v3,
         "E1_GoldRelevant": _run_gold_relevant,
         "E2_GoldTypes": _run_gold_types,
     }
+    runners.update({condition: _run_global_chain for condition in GLOBAL_CHAIN_CONDITIONS})
     run_fn = runners.get(cond_name)
     if run_fn is None:
         logger.error("Unknown condition: %s", cond_name)
@@ -783,8 +846,15 @@ def run_condition(
             graph_stats = compute_graph_stats(prep.nx_graph, prep.all_paths)
 
             extra_kwargs = {}
-            if cond_name in ("DCA_v2_NoGates", "DCA_v3_NoGates", "DCA_v4_ChainNoGates"):
+            if cond_name in (
+                "DCA_v2_NoGates",
+                "DCA_v3_NoGates",
+                "DCA_v4_ChainNoGates",
+                "DCA_v2_GlobalNoGates",
+            ):
                 extra_kwargs["gates_enabled"] = False
+            if cond_name in GATE_ABLATION_CONDITIONS:
+                extra_kwargs["gate_mode"] = GATE_ABLATION_CONDITIONS[cond_name]
             if collect_metrics:
                 extra_kwargs["collect_metrics"] = True
 
@@ -865,7 +935,7 @@ def run_condition(
                 for field in gate_fields
             },
         }
-    elif cond_name == "DCA_v1_Static" and n > 0:
+    elif cond_name in ("DCA_v1_Static", "DCA_RangeOnly", "DCA_TypeOnly") and n > 0:
         total_all = sum(p.get("n_paths_all", 0) for p in preds)
         total_filt = sum(p.get("n_paths_filtered", 0) for p in preds)
         path_info = {

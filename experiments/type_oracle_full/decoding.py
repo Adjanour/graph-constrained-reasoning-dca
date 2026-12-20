@@ -2,7 +2,7 @@
 decoding.py — Constrained decoding strategies for DCA-Trie.
 
 - ``run_constrained_decoding`` — baseline & v1 single-pass GCR
-- ``dca_v2_generate`` — v2 iterative hop-by-hop trie expansion (DoG-style)
+- ``dca_legacy_stepwise_generate`` — historical hop-by-hop trie expansion
 
 Design
 ------
@@ -36,12 +36,12 @@ from utils import PATH_START, PATH_END, logger
 
 
 # ---------------------------------------------------------------------------
-# Beam unit for v2 iterative decoding
+# Beam unit for the legacy step-wise decoder
 # ---------------------------------------------------------------------------
 
 @dataclass
-class BeamUnit:
-    """A single beam in v2 iterative decoding."""
+class LegacyStepwiseBeam:
+    """A single beam in the historical restart-per-hop decoder."""
     sequence: str
     head_pool: Set[str] = field(default_factory=set)
     score: float = 0.0
@@ -182,7 +182,7 @@ def _get_gated_paths(
 # DCA-Trie v2: iterative hop-by-hop trie expansion (DoG-style)
 # ---------------------------------------------------------------------------
 
-def dca_v2_generate(
+def dca_legacy_stepwise_generate(
     data,
     nx_graph,
     llm_model,
@@ -279,7 +279,7 @@ def dca_v2_generate(
         )
         if first_hop_paths:
             initial_beams.append(
-                BeamUnit(sequence=prompt, head_pool={entity}, score=0.0, step=0)
+                LegacyStepwiseBeam(sequence=prompt, head_pool={entity}, score=0.0, step=0)
             )
 
     if not initial_beams:
@@ -400,7 +400,7 @@ def dca_v2_generate(
                     hop_score = 0.0
 
                 new_beams.append(
-                    BeamUnit(
+                    LegacyStepwiseBeam(
                         sequence=f"{prompt}\n{PATH_START}{accumulated_path}",
                         head_pool=beam.head_pool | {new_entity},
                         score=beam.score + hop_score,

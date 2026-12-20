@@ -3,13 +3,12 @@ type_oracle.py
 ==============
 Purely symbolic type oracle using the Freebase ontology schema.
 
-The Freebase schema (present in every WebQSP/CWQ subgraph) encodes:
-  - Entity types via common.topic.notable_types
-  - Property domains/ranges via rdf-schema#domain and rdf-schema#range
-  - Property type constraints via type.property.expected_type
-
-None of this requires embeddings. It is ground-truth structural
-information from the KG itself.
+Entity types are extracted from subgraph type triples when available.
+Relation ranges use curated metadata or an independently supplied schema;
+candidate edges do not define the schema used to judge themselves.
+Question-derived terminal types are heuristic. Missing evidence passes.
+Compatibility does not establish relevance or guarantee answer correctness.
+The oracle itself requires no embeddings or model dependencies.
 
 Usage
 -----

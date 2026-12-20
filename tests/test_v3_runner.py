@@ -6,6 +6,7 @@ the baseline's so ``compute_hits`` scores both conditions identically.
 """
 
 import json
+from types import SimpleNamespace
 
 import experiment
 import main
@@ -49,7 +50,8 @@ def test_every_method_maps_to_registered_conditions():
         "GCR_Baseline", "DCA_v1_Static", "DCA_v2_Dynamic", "DCA_v2_NoGates",
         "DCA_v3_Lazy", "DCA_v3_NoGates",
         "DCA_v4_Chain", "DCA_v4_ChainNoGates", "E1_GoldRelevant", "E2_GoldTypes",
-        "DCA_GlobalState_Conservative",
+        "DCA_GlobalState_Conservative", "DCA_v2_Global", "DCA_v2_GlobalNoGates",
+        "DCA_RangeOnly", "DCA_TypeOnly",
     }
     for method, conditions in main.CONDITIONS_BY_METHOD.items():
         assert set(conditions) <= registered, method
@@ -61,6 +63,33 @@ def test_conservative_method_keeps_global_state_controls_together():
         "DCA_v3_NoGates",
         "DCA_GlobalState_Conservative",
     ]
+
+
+def test_global_v2_method_uses_the_single_pass_chain_conditions():
+    assert main.CONDITIONS_BY_METHOD["v2-global"] == [
+        "GCR_Baseline",
+        "DCA_v2_GlobalNoGates",
+        "DCA_v2_Global",
+    ]
+    assert main.CONDITIONS_BY_METHOD["v2"] == ["DCA_v2_Global"]
+    assert main.CONDITIONS_BY_METHOD["v2-legacy"] == ["DCA_v2_Dynamic"]
+
+
+def test_global_v2_condition_is_routed_to_the_chain_runner(tokenizer, webqsp):
+    question = webqsp[0]
+    model = StubModel(tokenizer)
+    prep = experiment.PrepCache.build(question, 2, enumerate_paths=False)
+
+    result, trie_ok = experiment._run_global_chain(
+        model, StubBuilder(), question, question["id"], "DCA_v2_Global", prep,
+        index_len=2, max_new_tokens=256, beam_size=5,
+    )
+
+    from lazy_constraint import WellFormedChainConstraint
+
+    assert trie_ok
+    assert isinstance(model.seen_constraint, WellFormedChainConstraint)
+    assert result["mode"] == "DCA_v2_Global"
 
 
 def test_relation_schema_loader_accepts_training_schema_artifact(tmp_path):
@@ -80,6 +109,33 @@ def test_relation_schema_loader_accepts_training_schema_artifact(tmp_path):
             "range": frozenset({"Person"}),
         }
     }
+
+
+def test_preflight_normalizes_multiple_model_paths(tmp_path, monkeypatch):
+    seen_paths = []
+    monkeypatch.setattr(
+        main,
+        "_model_is_cached",
+        lambda path: seen_paths.append(path) or True,
+    )
+    args = SimpleNamespace(
+        model_path=["first/model", "second/model"],
+        dtype="bf16",
+        quant="none",
+        allow_cpu=False,
+        k=5,
+    )
+
+    assert main._preflight(
+        args, tmp_path, "Test GPU", 24.0, (8, 0)
+    ) == []
+    assert seen_paths == ["first/model", "second/model"]
+
+
+def test_dry_run_is_an_explicit_cpu_safe_runner_mode():
+    args = main._build_parser().parse_args(["--dry-run"])
+
+    assert args.dry_run is True
 
 
 def test_run_v3_produces_a_baseline_shaped_record(tokenizer, webqsp):
